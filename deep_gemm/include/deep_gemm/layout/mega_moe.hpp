@@ -28,6 +28,7 @@ constexpr uint32_t kJettyCacheBytesPerCore = 3200;
 
 // SIMT threads per metadata VF
 constexpr uint32_t kNumDispatchThreads = 512;
+constexpr uint32_t kDispatchChunkRows = 16;
 
 // Packed count: arrivals [31:24], value [23:0]
 constexpr uint32_t kCountArrivalBit = 1u << 24;
@@ -266,6 +267,11 @@ struct RetiredState {
     uint64_t epoch, num_experts, metadata_end, prev_tokens;
 };
 
+struct DispatchStorage {
+    uint64_t base = 0;
+    uint32_t capacity = 0, experts = 0, hidden = 0;
+};
+
 // GM workspace layout; all offsets are relative to the allocation base
 struct Workspace {
 private:
@@ -290,6 +296,7 @@ public:
 
     Config config;
     uint32_t num_max_progress_blocks;
+    bool dispatch_urma_write;
 
     // Control and count snapshots have fixed positions across payload layouts
     uint64_t next_offset = 0;
@@ -371,10 +378,36 @@ public:
     Buffer<uint32_t> token_dst_metadata{
         next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.num_topk, kNumBufferAlignmentBytes};
 
-    const uint64_t num_aligned_bytes = aligned(next_offset, 2 * 1024 * 1024);
+    // Keep Dispatch packet addresses fixed across views of the registered root.
+    DispatchStorage dispatch_storage;
+    uint64_t dispatch_next_offset = dispatch_urma_write ? dispatch_storage.base : next_offset;
+    const uint32_t dispatch_chunks_per_expert = ceil_div(dispatch_storage.capacity, kDispatchChunkRows);
+    // Each fixed-capacity slot stores epoch at byte 0, X at byte 32,
+    // and scales at byte 32 + actual_rows * hidden.
+    const uint64_t dispatch_packet_bytes = aligned(uint64_t{32} + kDispatchChunkRows *
+        (dispatch_storage.hidden + static_cast<uint64_t>(dispatch_storage.hidden / MX_SF_DIVISOR) * sizeof(int16_t)), uint64_t{32});
+    const uint64_t dispatch_packet_count = dispatch_urma_write
+        ? static_cast<uint64_t>(dispatch_storage.experts) * dispatch_chunks_per_expert : 0;
+    Buffer<uint64_t, kL2SectorBytes> dispatch_source_epoch{
+        dispatch_next_offset, dispatch_urma_write ? dispatch_storage.experts : 0u, dispatch_urma_write ? kL2SectorBytes : 1};
+    Buffer<uint32_t> dispatch_source_rows{
+        dispatch_next_offset, dispatch_urma_write ? dispatch_storage.experts : 0u, dispatch_urma_write ? kL2SectorBytes : 1};
+    Buffer<uint8_t> dispatch_send{
+        dispatch_next_offset, dispatch_packet_count * dispatch_packet_bytes, dispatch_urma_write ? kNumBufferAlignmentBytes : 1};
+    Buffer<uint8_t> dispatch_inbox{
+        dispatch_next_offset, dispatch_packet_count * dispatch_packet_bytes, dispatch_urma_write ? kNumBufferAlignmentBytes : 1};
+    Buffer<uint64_t, kL2SectorBytes> dispatch_ready{
+        dispatch_next_offset, dispatch_packet_count, dispatch_urma_write ? kL2SectorBytes : 1};
 
-    constexpr __aicore__ Workspace(Config config, uint32_t num_max_progress_blocks = 0):
-        config(config), num_max_progress_blocks(num_max_progress_blocks ? num_max_progress_blocks : config.get_num_max_progress_blocks()) {}
+    const uint64_t num_aligned_bytes = aligned(
+        next_offset > dispatch_next_offset ? next_offset : dispatch_next_offset, 2 * 1024 * 1024);
+
+    constexpr __aicore__ Workspace(Config config, uint32_t num_max_progress_blocks = 0,
+                                   bool dispatch_urma_write = false, DispatchStorage storage = {}):
+        config(config), num_max_progress_blocks(num_max_progress_blocks ? num_max_progress_blocks : config.get_num_max_progress_blocks()),
+        dispatch_urma_write(dispatch_urma_write),
+        dispatch_storage(storage.base ? storage : DispatchStorage{
+            next_offset, config.num_max_tokens_per_rank, config.num_experts, config.hidden}) {}
 };
 
 } // namespace deep_gemm::mega_moe::layout

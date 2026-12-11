@@ -240,6 +240,16 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             if constexpr (not kLowLatency)
                 asc_threadfence();
         }
+        if constexpr (kWorkspace.dispatch_urma_write) {
+            // Publish only this core's completed source routes; receiving counts are independent.
+            if (thread_idx < kNumThreadsPerWarp) {
+                for (uint32_t expert = expert_begin + thread_idx; expert < expert_end; expert += kNumThreadsPerWarp) {
+                    asc_stcg(kWorkspace.dispatch_source_rows.get_ptr(buffer, expert), ub_expert_send_count[expert]);
+                    asc_threadfence();
+                    asc_stcg(kWorkspace.dispatch_source_epoch.get_ptr(buffer, expert), next_epoch);
+                }
+            }
+        }
         const auto send_counts = [&]() __aicore__ __simt_callee__ {
             for (uint32_t expert_idx = expert_begin + thread_idx; expert_idx < expert_end; expert_idx += layout::kNumDispatchThreads) {
                 const auto remote_base = layout::SymBuffer::map(buffer, expert_idx / kNumExpertsPerRank, ub_offsets);

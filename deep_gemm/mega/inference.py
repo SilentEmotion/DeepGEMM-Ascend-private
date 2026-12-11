@@ -25,6 +25,8 @@ class SymmBuffer:
     or 'v5' for bounded Combine lag with fixed M-blocks.
     All ranks must use the same mapping and mode. Views inherit both from their base.
     Data views borrow memory: keep a SymmBuffer owner alive until all accesses complete.
+    dispatch_urma_write=True adds cross-host Dispatch WRITEs on the prepared Combine
+    queues; use low_latency=True, combine_urma=True and no POD Union mapping.
     Views become invalid when the last owner releases its lease, even if the views are retained
     """
 
@@ -37,7 +39,8 @@ class SymmBuffer:
                  activation: str = 'swiglu',
                  base: 'SymmBuffer | None' = None,
                  *, union_port_ids: Sequence[int] | None = None,
-                 union_sync: Literal['v2', 'v3', 'v4', 'v5'] | None = None):
+                 union_sync: Literal['v2', 'v3', 'v4', 'v5'] | None = None,
+                 dispatch_urma_write: bool | None = None):
         assert mma_type == 'fp8xfp4', 'Ascend MegaMoE currently supports only fp8xfp4'
         assert activation == 'swiglu', 'Ascend MegaMoE currently supports only swiglu'
         self.group = group
@@ -61,6 +64,9 @@ class SymmBuffer:
                 raise ValueError('POD Union sync mode must match the base buffer')
             port_ids = base._union_port_ids
             sync_mode = base._union_sync_mode
+            if dispatch_urma_write is not None and dispatch_urma_write != base.dispatch_urma_write:
+                raise ValueError('Dispatch mode must match the base buffer')
+            dispatch_urma_write = base.dispatch_urma_write
         elif port_ids is not None and union_sync is None:
             sync_mode = 3
         if port_ids is None and sync_mode:
@@ -73,14 +79,17 @@ class SymmBuffer:
                 raise ValueError('POD Union phases require EP32 or EP64 with distinct consecutive blocks of eight ranks per port')
         self._union_port_ids = port_ids
         self._union_sync_mode = sync_mode
+        self.dispatch_urma_write = bool(dispatch_urma_write)
 
         num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_mega_moe(
             group.size(), num_experts, num_max_tokens_per_rank, num_topk,
-            hidden, intermediate_hidden, mma_type, activation, num_shared_experts, sync_mode)
+            hidden, intermediate_hidden, mma_type, activation, num_shared_experts, sync_mode,
+            self.dispatch_urma_write)
         if base is None:
             rank_idx = group.rank()
             self.handle = _C.SymmBuffer(rank_idx, group.size(),
-                                        group._get_backend(torch.device('npu')).get_hccl_comm_name(rank_idx), num_bytes)
+                                        group._get_backend(torch.device('npu')).get_hccl_comm_name(rank_idx),
+                                        num_bytes, self.dispatch_urma_write)
             self.buffer = self.handle.buffer
         else:
             assert base.buffer is not None and base.handle is not None and base.group is group, 'Cannot reuse an invalid symmetric buffer'
