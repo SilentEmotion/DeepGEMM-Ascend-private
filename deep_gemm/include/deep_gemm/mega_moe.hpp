@@ -1464,7 +1464,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         if (signal) {
             // Single-batch V0 reuses last WRITE for CQE; V5 Lag or multi-batch unsignaled windows append one fencing NOP.
             if (jetty.num_written_wqes > 0 and (ready_write or (not lag_enabled and not has_unsignaled))) {
-                jetty.checkpoint_last_write();
+                jetty.checkpoint_last_write(ready_write);
             } else {
                 if (jetty.num_written_wqes == 0)
                     jetty.begin_stage(jetty_state->head);
@@ -2132,7 +2132,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 const uint64_t dst_offset = kWorkspace.combine_input.offset +
                     (active_bank_elems + static_cast<uint64_t>(combine_m_idx) * kConfig.hidden) * sizeof(bfloat16_t);
                 jetty_state->head = jetty.write_at(jetty_state->head, dst_rank_idx, dst_offset, src,
-                                                  send_rows * kConfig.hidden * sizeof(bfloat16_t), true);
+                                                  send_rows * kConfig.hidden * sizeof(bfloat16_t));
                 sent_rows += send_rows;
                 if (jetty.num_written_wqes == min(wqes_per_doorbell, jetty_state->sq_depth - 4))
                     submit_urma(false);
