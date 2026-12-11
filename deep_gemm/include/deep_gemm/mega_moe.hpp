@@ -1641,11 +1641,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             uint32_t src_token_stride = 0;
             if constexpr (kLowLatency) {
                 const uint64_t meta_bank_offset = active_bank * layout::kFastSrcMetadataBankElems;
+                constexpr uint32_t kReadyMask = layout::kRecordReadyMask;
+                const uint32_t expected_ready = layout::record_ready_marker(active_bank);
                 const auto metadata_ptr = kWorkspace.fast_src_metadata.get_ptr(buffer,
                     meta_bank_offset + kConfig.get_src_metadata_idx(pull.expert.local_expert_idx, src_rank_idx, src_slot_idx, layout::kNumFastSrcSlotsPerExpert));
                 const auto trace = timer.begin(AIV_DISPATCH_WAIT);
                 comm::wait_until([&]() __aicore__ {
-                    if (((token_metadata = asc_load_dev(metadata_ptr)) & layout::kRecordArrivalBit) != 0)
+                    if (((token_metadata = asc_load_dev(metadata_ptr)) & kReadyMask) == expected_ready)
                         return true;
                     comm::backoff();
                     return false;
@@ -1653,7 +1655,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 timer.finish(AIV_DISPATCH_WAIT, trace);
                 timer.annotate(AIV_DISPATCH_WAIT, trace, pull.pool_block_idx);
                 asc_store_dev(metadata_ptr, uint64_t{0});
-                token_metadata &= ~uint64_t{layout::kRecordArrivalBit};
+                token_metadata &= ~uint64_t{layout::kRecordReadyMask};
 
                 // 首波只探一次下一行，不轮询；两行分别占用已有的相邻 UB 槽。
                 // scale 行有 padding 的形状不能用下面的紧排 DMA。
@@ -1670,8 +1672,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                             meta_bank_offset + kConfig.get_src_metadata_idx(pull.expert.local_expert_idx, src_rank_idx,
                                 second_slot, layout::kNumFastSrcSlotsPerExpert));
                         const uint64_t candidate = asc_load_dev(second_ptr);
-                        if ((candidate & layout::kRecordArrivalBit) != 0) {
-                            second_metadata = candidate & ~uint64_t{layout::kRecordArrivalBit};
+                        if ((candidate & kReadyMask) == expected_ready) {
+                            second_metadata = candidate & ~uint64_t{kReadyMask};
                             src_token_stride = dispatch_pair_stride(source_token(token_metadata),
                                 source_token(second_metadata), kNumAICores);
                             if (src_token_stride != 0) {

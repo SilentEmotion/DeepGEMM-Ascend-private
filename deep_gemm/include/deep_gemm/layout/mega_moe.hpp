@@ -34,6 +34,10 @@ constexpr uint32_t kCountArrivalBit = 1u << 24;
 constexpr uint32_t kCountValueMask = kCountArrivalBit - 1;
 // Fast-metadata slots assume unique experts per token and num_tokens <= kNumFastSrcSlotsPerExpert
 constexpr uint32_t kRecordArrivalBit = 1u << 31, kNumFastSrcSlotsPerExpert = kNumCompletionMBlocks * BLOCK_M;
+// Low-latency Dispatch metadata is also its ready marker. Bit 30 records the
+// active ping-pong bank; route indices never use bits 30 or 31.
+constexpr uint32_t kRecordBankBit = 1u << 30;
+constexpr uint32_t kRecordReadyMask = kRecordArrivalBit | kRecordBankBit;
 constexpr uint64_t kFastSrcMetadataBankElems = static_cast<uint64_t>(kNumMaxExperts) * kNumFastSrcSlotsPerExpert;
 // Unwritten routed combine slots hold BF16 -NaN (0xFFFF), never produced by valid GEMM outputs
 constexpr uint16_t kCombineSentinelBF16 = 0xffffu;
@@ -45,6 +49,7 @@ constexpr uint64_t kCombineSentinelU64 = 0xffffffffffffffffull;
 constexpr uint32_t kReturnTokenBits = 12, kReturnRowBits = 17, kReturnBatch = 4;
 // Source ranks independently select their return layout from the local batch size.
 constexpr uint32_t kCompactRoute = 1u << (kReturnTokenBits + kReturnRowBits);
+static_assert(kCompactRoute < kRecordBankBit);
 // In producer-local metadata the high bit marks a row carrying a packet length.
 // URMA supports up to 64 ranks, leaving this bit free in the rank byte.
 constexpr uint32_t kGroupedRows = 1u << 31;
@@ -61,6 +66,10 @@ __aicore__ constexpr uint32_t return_token(uint32_t route) {
 }
 constexpr uint32_t return_batch_width(uint32_t num_tokens) {
     return num_tokens >= 128 && num_tokens <= 512 ? kReturnBatch : 1u;
+}
+
+__aicore__ constexpr uint32_t record_ready_marker(uint64_t bank) {
+    return kRecordArrivalBit | (static_cast<uint32_t>(bank) & 1u ? kRecordBankBit : 0u);
 }
 
 template <uint32_t Width>

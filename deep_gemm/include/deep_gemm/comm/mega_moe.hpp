@@ -288,7 +288,8 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                     : kWorkspace.src_token_metadata.get_ptr(remote_base,
                         kConfig.get_src_metadata_idx(local_expert_idx, rank_idx, slot_idx, 0));
                 asc_stcg(dst_meta_ptr,
-                    (static_cast<uint64_t>(weight_bits) << 32) | (kLowLatency ? layout::kRecordArrivalBit : 0) | route);
+                    (static_cast<uint64_t>(weight_bits) << 32) |
+                    (kLowLatency ? layout::record_ready_marker(meta_bank) : 0) | route);
             }
         }
         if constexpr (not kLowLatency) {
