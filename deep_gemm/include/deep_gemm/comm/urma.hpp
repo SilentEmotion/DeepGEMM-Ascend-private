@@ -127,7 +127,7 @@ struct Jetty {
         // Initialize each reusable NOP template once (overlapped with MTE2 cache DMA on warm rounds).
         for (uint32_t stage_idx = 0; stage_idx < kNumWQEStages; ++ stage_idx) {
             const auto nop = wqe_stages + (static_cast<uint64_t>(stage_idx + 1) * kNumWQEPerStage - 1) * kNumWQEBBBytes / sizeof(uint64_t);
-            nop[0] = kNopHeader | (5ULL << 16) | (1ULL << 19) | (1ULL << 21);
+            nop[0] = kNopHeader | (6ULL << 16) | (1ULL << 19) | (1ULL << 21);
             #pragma unroll
             for (uint32_t word_idx = 1; word_idx < kNumWQEBBBytes / sizeof(uint64_t); ++ word_idx)
                 nop[word_idx] = 0;
@@ -213,7 +213,8 @@ struct Jetty {
         has_nop = false;
     }
 
-    __aicore__ uint32_t write_at(uint32_t head, uint32_t peer_idx, uint64_t dst_offset, __gm__ const void* src, uint32_t num_bytes) {
+    __aicore__ uint32_t write_at(uint32_t head, uint32_t peer_idx, uint64_t dst_offset, __gm__ const void* src,
+                                 uint32_t num_bytes, bool strong_order = false) {
         assert(peer_idx < kNumRanks and peer_idx != rank_idx);
         assert(head - state->start_head < state->sq_depth - 4);
         const auto& peer = state->peers[peer_idx];
@@ -222,6 +223,8 @@ struct Jetty {
         const uint32_t slot_idx = head & (state->sq_depth - 1);
         const uint64_t owner = static_cast<uint64_t>((head & state->sq_depth) == 0) << 31;
         wqe[0] = kWriteHeader | owner | slot_idx;
+        if (strong_order)
+            wqe[0] = (wqe[0] & ~(7ULL << 16)) | (6ULL << 16);
         // Words 1..7: token, EID[0..1], token value, destination, byte count, source
         wqe[1] = peer.tp_token;
         wqe[2] = peer.eid[0];
@@ -264,7 +267,7 @@ struct Jetty {
         const auto wqe = wqe_stages +
             (static_cast<uint64_t>(stage_idx) * kNumWQEPerStage + num_written_wqes - 1) *
             kNumWQEBBBytes / sizeof(uint64_t);
-        wqe[0] |= (4ULL << 16) | (1ULL << 19) | (1ULL << 21);
+        wqe[0] = (wqe[0] & ~(7ULL << 16)) | (6ULL << 16) | (1ULL << 19) | (1ULL << 21);
         ++state->completions;
     }
 

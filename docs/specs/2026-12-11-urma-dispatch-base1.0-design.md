@@ -11,7 +11,7 @@
 1. 保留当前 Combine 的算法、数据布局和返回协议，包括四行合包、compact return metadata、双 bank、sentinel 归约及最终 CQ 与归约重叠的处理。
 2. 尽可能不改建链逻辑。沿用现有 `prepare_combine_urma(rank_hosts)` 和 `UrmaChannels`，不增加 endpoint、channel、独立 SQ/CQ 或独立内存注册。
 3. Dispatch 与 Combine 在同一个 AIV1 上执行，复用该 AIV 当前选用的 Jetty、SQ/CQ，并共用发送和完成状态。
-4. Dispatch 使用真实 ready WRITE 承担有序通知和完成请求，不新增 NOP。不修改现有 Combine 自身的 checkpoint 策略。
+4. Dispatch 使用真实 ready WRITE 承担有序通知和完成请求，不新增 NOP。Combine 保留原有 checkpoint 插入策略；按精度排查要求，将数据 WRITE、最终 WRITE checkpoint 和现有 NOP checkpoint 的 ODR 设置为 6（SO）。
 5. 沿用当前融合 kernel 的代码布局，不复制 PR16 的整套 `ep64_dispatch` kernel，不增加只有转发或简单计算作用的辅助封装。
 
 这里的“保留 Combine 逻辑”不等于所有涉及 Combine 的代码行都零修改。公共发送状态、提交边界和最终完成判断需要适配为同时覆盖 Dispatch 与 Combine；Combine 的数据处理、合包和归约算法保持现状。
@@ -103,7 +103,7 @@ Dispatch 与 Combine 可以在同一队列中交替提交，不各自保存一�
 
 1. 切换发送类型时，明确处理当前尚未提交的 WQE stage，避免覆盖另一类发送准备的描述符。
 2. WQE 搬入 SQ 并完成必要的数据可见性处理后，再敲 doorbell。
-3. Dispatch 的 ready WRITE 与 payload 位于同一 SQ，ready 使用 SO 顺序并请求 CQE；不额外插入 NOP。
+3. Dispatch 的 ready WRITE 与 payload 位于同一 SQ，ready 显式将 ODR 设置为 6（SO），保留 fence 和 CQE；不额外插入 NOP。设置时先清除原 ODR 三位，再写入 6，避免与原值按位 OR 得到错误编码。Combine 通过数据内 sentinel 判断到达，因此其 BF16 数据 WRITE 也使用 SO；最终 WRITE checkpoint 和现有 NOP checkpoint 同样使用 SO，原有批次及插入位置保持不变。Dispatch 的普通 payload WRITE 保留原配置。
 4. CQE 表示共享 SQ 中相应前缀完成，可能同时覆盖此前的 Dispatch 和 Combine WRITE，统一推进完成状态。
 5. 每次 Dispatch/Combine 切换不强制 Drain；按队列压力、源区复用需求和最终退出要求收 CQ。
 6. Combine 的行计数继续只统计 Combine BF16 行，不能把 Dispatch payload 或 ready WQE 计入。
