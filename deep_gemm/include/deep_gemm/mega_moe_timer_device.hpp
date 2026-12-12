@@ -56,12 +56,12 @@ public:
         return index;
     }
     __aicore__ void finish_send(DispatchSendTimingType type, uint32_t index,
-                               uint32_t expert = 0, uint32_t chunk = 0, uint32_t peer = 0, uint32_t rows = 0) {
+                               uint32_t expert = 0, uint32_t chunk = 0, uint32_t peer = 0, uint32_t rows = 0, bool mte = false) {
         if (data_ == nullptr or lane_ >= N_CORE_COUNT or lane_ % 3 != 2 or index >= MAX_DYNAMIC_ITER)
             return;
         asc_store_dev(data_ + SEND_TIMING_BASE + (lane_ / 3) * SEND_COUNTERS_PER_CORE +
                       (type * MAX_DYNAMIC_ITER + index) * 2 + 1, static_cast<int64_t>(asc_get_system_cycle()));
-        const int64_t tag = int64_t{expert} | (int64_t{chunk} << 16) | (int64_t{peer} << 32) | (int64_t{rows} << 48);
+        const int64_t tag = int64_t{expert} | (int64_t{chunk} << 16) | (int64_t{peer | (mte ? 0x8000u : 0u)} << 32) | (int64_t{rows} << 48);
         asc_store_dev(data_ + SEND_TAG_BASE + (lane_ / 3) * SEND_TAGS_PER_CORE + type * MAX_DYNAMIC_ITER + index, tag);
     }
     // One record per nonempty visit. A mixed M-block may be visited twice.
@@ -109,7 +109,7 @@ public:
     __aicore__ void finish(DynamicTimingType, uint32_t) {}
     __aicore__ void annotate(DynamicTimingType, uint32_t, uint32_t) {}
     __aicore__ uint32_t begin_send(DispatchSendTimingType) { return 0; }
-    __aicore__ void finish_send(DispatchSendTimingType, uint32_t, uint32_t = 0, uint32_t = 0, uint32_t = 0, uint32_t = 0) {}
+    __aicore__ void finish_send(DispatchSendTimingType, uint32_t, uint32_t = 0, uint32_t = 0, uint32_t = 0, uint32_t = 0, bool = false) {}
     __aicore__ void flush() {}
 };
 

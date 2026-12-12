@@ -28,6 +28,18 @@ static void check_layout(const layout::Workspace& workspace) {
 }
 
 int main() {
+    // Two warm experts per remote peer; never turn later chunks into MTE.
+    for (uint32_t ranks : {8u, 16u, 32u, 64u}) {
+        const uint32_t local_experts = 384 / ranks;
+        uint32_t mte = 0, urma = 0;
+        for (uint32_t expert = 8 * local_experts; expert < 384; ++expert) {
+            if (layout::dispatch_mte_prefix(expert % local_experts, 0)) ++mte;
+            else ++urma;
+            assert(not layout::dispatch_mte_prefix(expert % local_experts, 1));
+        }
+        assert(mte == (ranks - 8) * 2);
+        assert(mte + urma == (ranks - 8) * local_experts);
+    }
     const layout::Workspace root{{16, 384, 1, 1024, 6, 5120, 2304}, 0, true};
     const layout::Workspace view{{16, 384, 1, 128, 6, 5120, 2304}, root.num_max_progress_blocks,
                                   true, root.dispatch_storage};

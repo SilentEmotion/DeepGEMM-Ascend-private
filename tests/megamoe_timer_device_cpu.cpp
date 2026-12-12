@@ -48,6 +48,10 @@ int main() {
     sender.complete(AIV_COMBINE_BLOCK, cycle, 3, 4, 0, 2, 0, false);
     const auto send = sender.begin_send(AIV_DISPATCH_PACK);
     sender.finish_send(AIV_DISPATCH_PACK, send, 192, 2, 8, 16);
+    const auto mte = sender.begin_send(AIV_DISPATCH_WRITE_ISSUE);
+    sender.finish_send(AIV_DISPATCH_WRITE_ISSUE, mte, 192, 0, 8, 16, true);
+    assert(data[SEND_TAG_BASE + AIV_DISPATCH_WRITE_ISSUE * MAX_DYNAMIC_ITER] ==
+           (192LL | (0x8008LL << 32) | (16LL << 48)));
     sender.flush();
     const auto counts = N_TIMING_COUNTER + 2 * DYNAMIC_ITER_PER_CORE;
     assert(data[counts + AIV_DISPATCH_BLOCK] == 1 && data[counts + AIV_COMBINE_BLOCK] == 2);

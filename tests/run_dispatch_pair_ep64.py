@@ -20,7 +20,7 @@ from zipfile import ZipFile
 
 
 MATRIX = ((1024, "balanced"),)
-WARMUP, SAMPLES, TIMER = 10, 20, 9
+WARMUP, SAMPLES, TIMER = 10, 20, 10
 RETAINED, TRACE_LEAD_IN = 10, 4
 TRACE_ROUND = WARMUP + SAMPLES + TRACE_LEAD_IN + 1
 NODES, LOCAL = 8, 8
@@ -407,7 +407,7 @@ def audit(run):
             metadata = trace["metadata"]
             protocol = metadata["timer_protocol"]
             expected_visible = metadata.get("visible_event_count", perf["trace_events"])
-            need(protocol in (4, 8, TIMER) and len(events) == expected_visible and
+            need(protocol in (4, 8, 9, TIMER) and len(events) == expected_visible and
                  all(e["pid"] == rank for e in events), f"Invalid trace: {case} rank {rank}")
             with (root / f"{name}_timer.csv").open(encoding="utf-8", newline="") as stream:
                 csv_events = list(csv.DictReader(stream))

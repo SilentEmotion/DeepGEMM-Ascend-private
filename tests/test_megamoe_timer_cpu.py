@@ -268,7 +268,7 @@ class TimerTests(unittest.TestCase):
         self.assertEqual(len(events), 5)
         self.assertTrue(all(e['tid'] == 11 for e in events))
         ready = next(e for e in events if e['name'] == 'AIV_DISPATCH_SOURCE_WAIT_0')
-        self.assertEqual(ready['args'], dict(expert=192, chunk=2, peer=8, rows=16))
+        self.assertEqual(ready['args'], dict(expert=192, chunk=2, peer=8, rows=16, transport='urma'))
         self.assertAlmostEqual(ready['ts'] + ready['dur'], .8)
         packed = next(row for row in csv_rows if row['family'] == 'AIV_DISPATCH_PACK')
         self.assertEqual([packed[key] for key in ('expert', 'chunk', 'peer', 'rows')], ['192', '2', '8', '16'])
@@ -313,6 +313,32 @@ class TimerTests(unittest.TestCase):
         self.assertEqual(result['metadata']['timer_protocol'], 4)
         issue = next(e for e in result['traceEvents'] if e['name'] == 'AIV_DISPATCH_ISSUE_0')
         self.assertEqual((issue['tid'], issue['cat'], issue['args']['dispatch_rows']), (2, 'issue', 2))
+
+    def test_mte_publish_is_distinct_and_v9_send_tags_still_decode(self):
+        raw = Raw()
+        raw.send(0, 'AIV_DISPATCH_WRITE_ISSUE', 1200, 1500, expert=192, peer=0x8008, rows=16, count=2)
+        kind = timer.SEND_NAMES.index('AIV_DISPATCH_WRITE_ISSUE')
+        offset = timer.SEND_TIMING_BASE + kind * timer.MAX_DYNAMIC_ITER * 2 + 2
+        raw.data[offset], raw.data[offset + 1] = 1600, 1800
+        raw.data[timer.SEND_TAG_BASE + kind * timer.MAX_DYNAMIC_ITER + 1] = 193 | (8 << 32) | (16 << 48)
+        with TemporaryDirectory() as directory:
+            timer.export_trace(raw, directory)
+            trace = json.loads((Path(directory) / 'rank0000_timer.json').read_text())
+        event = next(e for e in trace['traceEvents'] if e['name'] == 'AIV_DISPATCH_MTE_PUBLISH_0')
+        self.assertEqual(event['args']['transport'], 'mte')
+        self.assertEqual(event['args']['peer'], 8)
+        ordinary = next(e for e in trace['traceEvents'] if e['name'] == 'AIV_DISPATCH_WRITE_ISSUE_1')
+        self.assertEqual(ordinary['args']['transport'], 'urma')
+        raw = Raw()
+        for lane in range(timer.N_CORE_COUNT):
+            raw.data[lane * timer.COUNTERS_PER_CORE + timer.VERSION_OFFSET] = 9
+        raw.send(0, 'AIV_DISPATCH_WRITE_ISSUE', 1200, 1500, expert=192, peer=8, rows=16)
+        with TemporaryDirectory() as directory:
+            timer.export_trace(raw, directory)
+            trace = json.loads((Path(directory) / 'rank0000_timer.json').read_text())
+        self.assertEqual(trace['metadata']['timer_protocol'], 9)
+        event = next(e for e in trace['traceEvents'] if e['name'] == 'AIV_DISPATCH_WRITE_ISSUE_0')
+        self.assertEqual(event['args']['transport'], 'urma')
 
     def test_wrong_protocol_or_truncated_capture_is_rejected(self):
         raw = Raw()

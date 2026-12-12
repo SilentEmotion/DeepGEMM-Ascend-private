@@ -29,6 +29,10 @@ constexpr uint32_t kJettyCacheBytesPerCore = 3200;
 // SIMT threads per metadata VF
 constexpr uint32_t kNumDispatchThreads = 512;
 constexpr uint32_t kDispatchChunkRows = 16;
+// All sources prioritize the same experts so their first GMM1 blocks can fill.
+__aicore__ constexpr bool dispatch_mte_prefix(uint32_t local_expert, uint32_t chunk) {
+    return local_expert < 2 and chunk == 0;
+}
 
 // Packed count: arrivals [31:24], value [23:0]
 constexpr uint32_t kCountArrivalBit = 1u << 24;

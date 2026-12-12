@@ -9,7 +9,7 @@ import sys
 
 
 # Keep in sync with include/deep_gemm/mega_moe_timer.hpp.
-TIMER_PROTOCOL_VERSION = 9
+TIMER_PROTOCOL_VERSION = 10
 FIXED_NAMES = [
     'KERNEL_TIMING', 'AIV_METADATA', 'AIC_METADATA_WAIT', 'AIC_END_SYNC',
     'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC', 'AIV_FINAL_REDUCE_POLL',
@@ -104,7 +104,9 @@ def _decode(raw, rank):
     if len(raw) not in (V4_BUFFER_SIZE, V8_BUFFER_SIZE, TOTAL_BUFFER_SIZE):
         raise ValueError(f'rank {rank}: expected {V4_BUFFER_SIZE}, {V8_BUFFER_SIZE} or {TOTAL_BUFFER_SIZE} int64 values, got {len(raw)}')
     legacy = len(raw) == V4_BUFFER_SIZE
-    protocol = 4 if legacy else 8 if len(raw) == V8_BUFFER_SIZE else TIMER_PROTOCOL_VERSION
+    protocol = 4 if legacy else 8 if len(raw) == V8_BUFFER_SIZE else int(raw[VERSION_OFFSET])
+    if protocol not in (4, 8, 9, 10):
+        raise ValueError(f'rank {rank}: unsupported timer version {protocol}')
     dynamic = DYNAMIC_NAMES_V4 if legacy else DYNAMIC_NAMES
     tags = TAG_FAMILIES_V4 if legacy else TAG_FAMILIES
     events = []
@@ -179,8 +181,13 @@ def _decode(raw, rank):
                     expert, chunk, peer, rows = ((tag >> shift) & 0xffff for shift in (0, 16, 32, 48))
                     if tag < 0 or rows > 16 or (family in SEND_NAMES[2:] and rows == 0):
                         raise ValueError(f'rank {rank} core {core}: invalid {family}[{index}] send tag {tag}')
-                    args = {} if family == SEND_NAMES[0] else dict(expert=expert, chunk=chunk, peer=peer, rows=rows)
-                    events.append((rank, core, 'AIV1', family, index, start, end, None, None, args))
+                    mte = protocol >= 10 and bool(peer & 0x8000)
+                    if protocol >= 10:
+                        peer &= 0x7fff
+                    args = {} if family == SEND_NAMES[0] else dict(expert=expert, chunk=chunk, peer=peer, rows=rows,
+                                                                 transport='mte' if mte else 'urma')
+                    event_family = 'AIV_DISPATCH_MTE_PUBLISH' if mte and family == 'AIV_DISPATCH_WRITE_ISSUE' else family
+                    events.append((rank, core, 'AIV1', event_family, index, start, end, None, None, args))
     return protocol, events
 
 
@@ -194,7 +201,7 @@ def _track(lane, family):
         return None if family.endswith('_WAIT') else 0
     if lane == 'AIV0':
         return 1
-    return 5 if family in SEND_NAMES else WORK_TRACK.get(_REPLACEMENTS.get(family, family))
+    return 5 if family in SEND_NAMES or family == 'AIV_DISPATCH_MTE_PUBLISH' else WORK_TRACK.get(_REPLACEMENTS.get(family, family))
 
 
 def export_trace(raw, directory, rank=0, clock_alignment=None):
@@ -208,7 +215,7 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
     stem = f'rank{rank:04d}_timer'
     with (directory / f'{stem}.csv').open('w', encoding='utf-8', newline='') as out:
         writer = csv.writer(out)
-        details = ('m_block', 'n_block', 'pass_id', 'rows', 'dispatch_pairs', 'completion', 'expert', 'chunk', 'peer')
+        details = ('m_block', 'n_block', 'pass_id', 'rows', 'dispatch_pairs', 'completion', 'expert', 'chunk', 'peer', 'transport')
         writer.writerow(('rank', 'core', 'lane', 'family', 'local_index', 'start_cycle', 'end_cycle',
                          'routed_tile', 'dispatch_rows', 'category', *details))
         for event in events:
@@ -262,7 +269,7 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
                        dispatch_sync='payload drain and progress submission; GMM1 issue marks consumer observation',
                        dispatch_send='Source wait ends at AIV1 ready observation, not AIV0 publication. '
                                      'Pack includes local MTE3 completion. Write issue ends after doorbell submission, not remote completion. '
-                                     'Peer wait protects previous inbox readers.',
+                                     'MTE publish ends after its ordered tail transfer. Peer wait protects previous inbox readers.',
                        tags=f'Work spans carry full M/N or pass tags. Early issue/wait tags cover {MAX_TAGGED_ITER} records.',
                        index='sequence within this lane and event family, not a global tile ID'),
                   out, separators=(',', ':'))
@@ -278,7 +285,7 @@ def main():
     args = parser.parse_args()
     size = args.raw.stat().st_size
     if size not in (V4_BUFFER_SIZE * 8, V8_BUFFER_SIZE * 8, TOTAL_BUFFER_SIZE * 8):
-        parser.error(f'expected a v4, v8 or v{TIMER_PROTOCOL_VERSION} timer buffer')
+        parser.error(f'expected a v4, v8, v9 or v{TIMER_PROTOCOL_VERSION} timer buffer')
     raw = array('q')
     with args.raw.open('rb') as stream:
         raw.fromfile(stream, size // 8)

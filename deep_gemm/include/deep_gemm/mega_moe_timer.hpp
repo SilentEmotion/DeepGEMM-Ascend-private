@@ -1,8 +1,8 @@
 #pragma once
 
 namespace AscendTimer {
-// v9 appends Dispatch send records; existing v8 lane and work-tag offsets stay fixed.
-constexpr int TIMER_PROTOCOL_VERSION = 9;
+// v10 adds the MTE transport bit to v9 send tags; all buffer offsets stay fixed.
+constexpr int TIMER_PROTOCOL_VERSION = 10;
 enum FixedTiming {
     KERNEL_TIMING_IDX,
     AIV_METADATA,
