@@ -324,11 +324,18 @@ class TimerTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             timer.export_trace(raw, directory)
             trace = json.loads((Path(directory) / 'rank0000_timer.json').read_text())
-        event = next(e for e in trace['traceEvents'] if e['name'] == 'AIV_DISPATCH_MTE_PUBLISH_0')
+        event = next(e for e in trace['traceEvents'] if e['name'] == 'AIV_DISPATCH_MTE_BARRIER_0')
         self.assertEqual(event['args']['transport'], 'mte')
         self.assertEqual(event['args']['peer'], 8)
         ordinary = next(e for e in trace['traceEvents'] if e['name'] == 'AIV_DISPATCH_WRITE_ISSUE_1')
         self.assertEqual(ordinary['args']['transport'], 'urma')
+        raw.send(0, 'AIV_DISPATCH_PACK', 1200, 1400, expert=192, peer=0x8008, rows=16)
+        self.assertTrue(any(e[3] == 'AIV_DISPATCH_MTE_TOKEN_SEND' for e in timer.decode(raw)))
+        for lane in range(timer.N_CORE_COUNT):
+            raw.data[lane * timer.COUNTERS_PER_CORE + timer.VERSION_OFFSET] = 10
+        self.assertTrue(any(e[3] == 'AIV_DISPATCH_MTE_PUBLISH' for e in timer.decode(raw)))
+        self.assertTrue(any(e[3] == 'AIV_DISPATCH_PACK' for e in timer.decode(raw)))
+
         raw = Raw()
         for lane in range(timer.N_CORE_COUNT):
             raw.data[lane * timer.COUNTERS_PER_CORE + timer.VERSION_OFFSET] = 9

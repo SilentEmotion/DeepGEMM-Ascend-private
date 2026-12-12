@@ -1,8 +1,9 @@
 #pragma once
 
 namespace AscendTimer {
-// v10 adds the MTE transport bit to v9 send tags; all buffer offsets stay fixed.
-constexpr int TIMER_PROTOCOL_VERSION = 10;
+// v11 distinguishes token-direct MTE submit and chunk barrier from URMA PACK/WRITE.
+// v10 transport tags and all buffer offsets remain compatible.
+constexpr int TIMER_PROTOCOL_VERSION = 11;
 enum FixedTiming {
     KERNEL_TIMING_IDX,
     AIV_METADATA,

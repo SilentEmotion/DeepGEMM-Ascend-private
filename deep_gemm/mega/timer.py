@@ -9,7 +9,7 @@ import sys
 
 
 # Keep in sync with include/deep_gemm/mega_moe_timer.hpp.
-TIMER_PROTOCOL_VERSION = 10
+TIMER_PROTOCOL_VERSION = 11
 FIXED_NAMES = [
     'KERNEL_TIMING', 'AIV_METADATA', 'AIC_METADATA_WAIT', 'AIC_END_SYNC',
     'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC', 'AIV_FINAL_REDUCE_POLL',
@@ -105,7 +105,7 @@ def _decode(raw, rank):
         raise ValueError(f'rank {rank}: expected {V4_BUFFER_SIZE}, {V8_BUFFER_SIZE} or {TOTAL_BUFFER_SIZE} int64 values, got {len(raw)}')
     legacy = len(raw) == V4_BUFFER_SIZE
     protocol = 4 if legacy else 8 if len(raw) == V8_BUFFER_SIZE else int(raw[VERSION_OFFSET])
-    if protocol not in (4, 8, 9, 10):
+    if protocol not in (4, 8, 9, 10, 11):
         raise ValueError(f'rank {rank}: unsupported timer version {protocol}')
     dynamic = DYNAMIC_NAMES_V4 if legacy else DYNAMIC_NAMES
     tags = TAG_FAMILIES_V4 if legacy else TAG_FAMILIES
@@ -186,7 +186,12 @@ def _decode(raw, rank):
                         peer &= 0x7fff
                     args = {} if family == SEND_NAMES[0] else dict(expert=expert, chunk=chunk, peer=peer, rows=rows,
                                                                  transport='mte' if mte else 'urma')
-                    event_family = 'AIV_DISPATCH_MTE_PUBLISH' if mte and family == 'AIV_DISPATCH_WRITE_ISSUE' else family
+                    event_family = family
+                    if mte:
+                        if family == 'AIV_DISPATCH_PACK' and protocol >= 11:
+                            event_family = 'AIV_DISPATCH_MTE_TOKEN_SEND'
+                        elif family == 'AIV_DISPATCH_WRITE_ISSUE':
+                            event_family = 'AIV_DISPATCH_MTE_BARRIER' if protocol >= 11 else 'AIV_DISPATCH_MTE_PUBLISH'
                     events.append((rank, core, 'AIV1', event_family, index, start, end, None, None, args))
     return protocol, events
 
@@ -201,7 +206,7 @@ def _track(lane, family):
         return None if family.endswith('_WAIT') else 0
     if lane == 'AIV0':
         return 1
-    return 5 if family in SEND_NAMES or family == 'AIV_DISPATCH_MTE_PUBLISH' else WORK_TRACK.get(_REPLACEMENTS.get(family, family))
+    return 5 if family in SEND_NAMES or family in ('AIV_DISPATCH_MTE_PUBLISH', 'AIV_DISPATCH_MTE_TOKEN_SEND', 'AIV_DISPATCH_MTE_BARRIER') else WORK_TRACK.get(_REPLACEMENTS.get(family, family))
 
 
 def export_trace(raw, directory, rank=0, clock_alignment=None):

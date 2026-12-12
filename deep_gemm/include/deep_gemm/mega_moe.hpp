@@ -109,6 +109,7 @@ constexpr PipeEvent<PIPE_MTE2, PIPE_V> kSentinelLoaded{4};
 constexpr PipeEvent<PIPE_V, PIPE_S> kSentinelChecked{5};
 constexpr PipeEvent<PIPE_MTE3, PIPE_MTE2> kTokenMetaUBEmpty{3};
 constexpr PipeEvent<PIPE_MTE2, PIPE_S> kTokenMetaFull{1};
+constexpr PipeEvent<PIPE_MTE2, PIPE_S> kDispatchTokenFull{2};
 constexpr PipeEvent<PIPE_MTE2, PIPE_S> kTailProbeFull{3};
 constexpr uint32_t kSentinelStatusBytes = 256;
 constexpr uint32_t kSentinelHeaderBytes = 2 * kSentinelStatusBytes;
@@ -1446,6 +1447,20 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     constexpr uint32_t wqe_addr = aligned(jetty_state_addr + static_cast<uint32_t>(sizeof(JettyState)), uint32_t{64});
     static_assert(aligned(static_cast<uint32_t>(sizeof(JettyState)), kDataBlockBytes) <= layout::kJettyCacheBytesPerCore);
     static_assert(wqe_addr + (kCombineWqeRows + 1) * urma::kNumWQEBBBytes <= UBSizeBytes);
+    // URMA LL never uses early-reduce scratch. Keep Jetty state and ALL WQE
+    // rows intact; final reduction may reuse this tail only after MTE3 drains.
+    constexpr uint32_t mte_control_addr = aligned(wqe_addr + (kCombineWqeRows + 1) * urma::kNumWQEBBBytes, uint32_t{32});
+    constexpr uint32_t mte_extra_addr = mte_control_addr + 2 * layout::kDispatchHeaderBytes;
+    constexpr uint32_t mte_row_bytes = kConfig.hidden + ub_pull_sf.size_per_stage();
+    static_assert(mte_extra_addr <= UBSizeBytes);
+    constexpr uint32_t mte_extra_rows = min(layout::kDispatchChunkRows - kNumPullStages,
+                                           (UBSizeBytes - mte_extra_addr) / mte_row_bytes);
+    constexpr uint32_t mte_rows_per_wave = kNumPullStages + mte_extra_rows;
+    constexpr ub_ptr<uint64_t> ub_mte_control(1, layout::kDispatchHeaderBytes / sizeof(uint64_t), mte_control_addr);
+    constexpr ub_ptr<float8_e4m3_t> ub_mte_token(1, kConfig.hidden, mte_extra_addr);
+    constexpr ub_ptr<int16_t> ub_mte_sf(1, ub_pull_sf.shape_n, ub_mte_token.offset(mte_extra_rows));
+    static_assert(ub_mte_sf.offset(mte_extra_rows) <= UBSizeBytes);
+    static_assert(kConfig.hidden != 5120 or mte_rows_per_wave == layout::kDispatchChunkRows);
     auto jetty_state = reinterpret_cast<__ubuf__ JettyState*>(static_cast<uint64_t>(jetty_state_addr));
     const auto jetty_cache_gm = kWorkspace.urma_jetty_cache.get_ptr(buffer, static_cast<uint64_t>(core_idx) * layout::kJettyCacheBytesPerCore);
     urma::Jetty<kConfig.num_ranks, 1, kCombineWqeRows + 1, kCombineWqeDone> jetty(
@@ -1894,17 +1909,77 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     dispatch_pack_trace = timer.begin_send(AIV_DISPATCH_PACK);
                 }
 
-                const uint64_t packet_idx = uint64_t{peer} * kWorkspace.dispatch_packets_per_source + packet_prefix + chunk;
-                const auto local_packet = kWorkspace.dispatch_send.get_ptr(buffer, packet_idx * kWorkspace.dispatch_packet_bytes);
-                const auto packet = mte_prefix
-                    ? kWorkspace.dispatch_inbox.get_ptr(peer_base, remote_packet * kWorkspace.dispatch_packet_bytes)
-                    : local_packet;
-                const auto x = reinterpret_cast<__gm__ float8_e4m3_t*>(packet + layout::kDispatchHeaderBytes);
-                const auto sf = reinterpret_cast<__gm__ int16_t*>(packet + layout::kDispatchHeaderBytes + uint64_t{count} * kConfig.hidden);
                 const auto routes = kWorkspace.expert_token_topk_idx.get_ptr(buffer,
                     uint64_t{dispatch_expert} * kConfig.num_src_slots_per_expert + dispatch_row);
+                if (mte_prefix) {
+                    const auto packet = kWorkspace.dispatch_inbox.get_ptr(peer_base, remote_packet * kWorkspace.dispatch_packet_bytes);
+                    const auto x = reinterpret_cast<__gm__ float8_e4m3_t*>(packet + layout::kDispatchHeaderBytes);
+                    const auto sf = reinterpret_cast<__gm__ int16_t*>(packet + layout::kDispatchHeaderBytes + uint64_t{count} * kConfig.hidden);
+                    const auto commit = packet + kWorkspace.dispatch_commit_offset;
+                    // Own all receive slots until the chunk and its tail have drained.
+                    wait<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
+                    for (uint32_t i = 0; i < ub_mte_control.shape_n; ++i) {
+                        ub_mte_control[0].ptr()[i] = i == 0 ? layout::dispatch_descriptor(dispatch_expert, chunk, count) : 0;
+                        ub_mte_control[1].ptr()[i] = i == 0 ? current_epoch : 0;
+                    }
+                    asc_sync_data_barrier(DSB_UB);
+                    copy_ub_to_gm(packet, ub_mte_control[0].template ptr<uint8_t>(),
+                                  1, layout::kDispatchHeaderBytes, layout::kDispatchHeaderBytes, kWriteThroughShare);
+                    for (uint32_t first = 0; first < count; first += mte_rows_per_wave) {
+                        const uint32_t rows = min(mte_rows_per_wave, count - first);
+                        for (uint32_t slot = 0; slot < rows; ++slot) {
+                            const auto token_ub = slot < kNumPullStages ? ub_pull_token[slot].ptr() : ub_mte_token[slot - kNumPullStages].ptr();
+                            const auto sf_ub = slot < kNumPullStages ? ub_pull_sf[slot].ptr() : ub_mte_sf[slot - kNumPullStages].ptr();
+                            const uint32_t row = first + slot;
+                            const uint32_t token = asc_load_dev(routes + row) / kConfig.num_topk;
+                            copy_gm_to_ub(token_ub, kWorkspace.input.acts.data.get_ptr(buffer, uint64_t{token} * kConfig.hidden),
+                                          1, kConfig.hidden, kConfig.hidden, asc_load_l2_cache_mode::NOTALLOC_KEEP);
+                            copy_gm_to_ub(sf_ub, kWorkspace.input.acts.sf.get_ptr(buffer, uint64_t{token} * kConfig.num_input_sf_pairs),
+                                          1, kConfig.num_input_sf_pairs, kConfig.num_input_sf_pairs * sizeof(int16_t),
+                                          asc_load_l2_cache_mode::NOTALLOC_KEEP);
+                            // Scalar consumes this event before reusing its ID. Only the
+                            // local load waits; the previous token's remote store can run.
+                            notify<PIPE_MTE2, PIPE_S>(kDispatchTokenFull);
+                            wait<PIPE_MTE2, PIPE_S>(kDispatchTokenFull);
+                            copy_ub_to_gm(x + uint64_t{row} * kConfig.hidden, token_ub,
+                                          1, kConfig.hidden, kConfig.hidden, kWriteThroughShare);
+                            copy_ub_to_gm(sf + uint64_t{row} * kConfig.num_input_sf_pairs, sf_ub,
+                                          1, kConfig.num_input_sf_pairs, kConfig.num_input_sf_pairs * sizeof(int16_t), kWriteThroughShare);
+                        }
+                        // H=5120 fits the whole 16-token chunk. Larger H uses bounded
+                        // waves and must drain before reusing a token's UB slot.
+                        if (first + rows < count) {
+                            asc_sync_pipe(PIPE_MTE3);
+                            wait_for_stores();
+                        }
+                    }
+                    uint32_t dispatch_barrier_trace = 0;
+                    if constexpr (kTimer) {
+                        timer.finish_send(AIV_DISPATCH_PACK, dispatch_pack_trace, dispatch_expert, chunk, peer, count, true);
+                        dispatch_barrier_trace = timer.begin_send(AIV_DISPATCH_WRITE_ISSUE);
+                    }
+                    // One core's chunk barrier, NOT a cross-core barrier. Payload
+                    // completes before the epoch release and any following URMA WQE.
+                    asc_sync_pipe(PIPE_MTE3);
+                    wait_for_stores();
+                    copy_ub_to_gm(commit, ub_mte_control[1].template ptr<uint8_t>(),
+                                  1, 32, 32, kWriteThroughShare);
+                    wait_for_stores();
+                    notify<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
+                    if constexpr (kTimer)
+                        timer.finish_send(AIV_DISPATCH_WRITE_ISSUE, dispatch_barrier_trace, dispatch_expert,
+                                          chunk, peer, count, true);
+                    dispatch_row += count;
+                    if constexpr (kTimer)
+                        dispatch_trace_started = dispatch_row == total or dispatch_prefix_phase;
+                    return true;
+                }
 
-                // Borrow the receive scratch only after all its outstanding stores finish.
+                // Only URMA packs a local GM packet for its contiguous payload WRITE.
+                const uint64_t packet_idx = uint64_t{peer} * kWorkspace.dispatch_packets_per_source + packet_prefix + chunk;
+                const auto packet = kWorkspace.dispatch_send.get_ptr(buffer, packet_idx * kWorkspace.dispatch_packet_bytes);
+                const auto x = reinterpret_cast<__gm__ float8_e4m3_t*>(packet + layout::kDispatchHeaderBytes);
+                const auto sf = reinterpret_cast<__gm__ int16_t*>(packet + layout::kDispatchHeaderBytes + uint64_t{count} * kConfig.hidden);
                 wait<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
                 for (uint32_t row = 0; row < count; ++row) {
                     const uint32_t token = asc_load_dev(routes + row) / kConfig.num_topk;
@@ -1922,53 +1997,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, 0);
                     wait<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, 0);
                 }
-                // Descriptor is part of the payload, never part of its release WRITE.
-                asc_store_dev(reinterpret_cast<__gm__ uint64_t*>(local_packet),
-                              layout::dispatch_descriptor(dispatch_expert, chunk, count));
-                asc_sync_data_barrier(DSB_DDR);
-                if (mte_prefix) {
-                    copy_gm_to_ub(ub_pull_token[0].template ptr<uint8_t>(), local_packet, 1, layout::kDispatchHeaderBytes, layout::kDispatchHeaderBytes);
-                    notify<PIPE_MTE2, PIPE_MTE3>(kPullFull, 0);
-                    wait<PIPE_MTE2, PIPE_MTE3>(kPullFull, 0);
-                    copy_ub_to_gm(packet, ub_pull_token[0].template ptr<uint8_t>(),
-                                  1, layout::kDispatchHeaderBytes, layout::kDispatchHeaderBytes, kWriteThroughShare);
-                    wait_for_stores();
-                }
+                asc_store_dev(reinterpret_cast<__gm__ uint64_t*>(packet), layout::dispatch_descriptor(dispatch_expert, chunk, count));
                 notify<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
                 wait_for_stores();
                 const auto commit = reinterpret_cast<__gm__ uint64_t*>(packet + kWorkspace.dispatch_commit_offset);
-                if (not mte_prefix)
-                    asc_store_dev(commit, current_epoch);
+                asc_store_dev(commit, current_epoch);
                 asc_sync_data_barrier(DSB_DDR);
                 uint32_t dispatch_write_trace = 0;
                 if constexpr (kTimer) {
-                    timer.finish_send(AIV_DISPATCH_PACK, dispatch_pack_trace, dispatch_expert,
-                                      dispatch_row / layout::kDispatchChunkRows, peer, count, mte_prefix);
+                    timer.finish_send(AIV_DISPATCH_PACK, dispatch_pack_trace, dispatch_expert, chunk, peer, count);
                     dispatch_write_trace = timer.begin_send(AIV_DISPATCH_WRITE_ISSUE);
-                }
-
-                if (mte_prefix) {
-                    // Payload MTE3 stores have completed before publishing the packet tail.
-                    // Reuse the receive UB only after the preceding payload has retired.
-                    const auto local_commit = kWorkspace.dispatch_send.get_ptr(buffer,
-                        packet_idx * kWorkspace.dispatch_packet_bytes + kWorkspace.dispatch_commit_offset);
-                    asc_store_dev(reinterpret_cast<__gm__ uint64_t*>(local_commit), current_epoch);
-                    asc_sync_data_barrier(DSB_DDR);
-                    wait<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, 0);
-                    copy_gm_to_ub(ub_pull_token[0].template ptr<uint8_t>(), local_commit, 1, 32, 32);
-                    notify<PIPE_MTE2, PIPE_MTE3>(kPullFull, 0);
-                    wait<PIPE_MTE2, PIPE_MTE3>(kPullFull, 0);
-                    copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(commit), ub_pull_token[0].template ptr<uint8_t>(),
-                                  1, 32, 32, kWriteThroughShare);
-                    wait_for_stores();
-                    notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, 0);
-                    if constexpr (kTimer)
-                        timer.finish_send(AIV_DISPATCH_WRITE_ISSUE, dispatch_write_trace, dispatch_expert,
-                                          chunk, peer, count, true);
-                    dispatch_row += count;
-                    if constexpr (kTimer)
-                        dispatch_trace_started = dispatch_row == total or dispatch_prefix_phase;
-                    return true;
                 }
 
                 // Leave the older Combine prefix on the same SQ; the packet tail checkpoints it.
