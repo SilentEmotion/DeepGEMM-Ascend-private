@@ -1,8 +1,9 @@
 #pragma once
 
 namespace AscendTimer {
-// v8: AIV1 completion spans with full M-block/tile identities. v4 used per-issue slots.
-constexpr int TIMER_PROTOCOL_VERSION = 8;
+// v9: coarse AIV1 request-issue spans; no timer-only completion waits.
+// Keep the v8 buffer layout so the decoder can still read historical captures.
+constexpr int TIMER_PROTOCOL_VERSION = 9;
 enum FixedTiming {
     KERNEL_TIMING_IDX,
     AIV_METADATA,

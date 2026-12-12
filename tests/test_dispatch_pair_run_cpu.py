@@ -94,6 +94,14 @@ class TestDispatchPairRun(unittest.TestCase):
             trace_csv.write_text("family,dispatch_pairs\n" + "AIC_GMM1_WAIT,\n" * 96 +
                                  "AIV_DISPATCH_BLOCK,3\n")
             self.assertEqual(runner.audit(root)[runner.case_name(bs, routing)]["tagged_dispatch_pairs"], 4)
+            trace['metadata']['timer_protocol'] = 9
+            trace['traceEvents'][0] = dict(ph='X', name='AIV_DISPATCH_ISSUE_0', pid=rank)
+            timer_path.write_text(json.dumps(trace))
+            trace_csv.write_text("family,dispatch_pairs\n" + "AIC_GMM1_WAIT,\n" * 96 +
+                                 "AIV_DISPATCH_ISSUE,\n")
+            untagged = runner.audit(root)[runner.case_name(bs, routing)]
+            self.assertIsNone(untagged['tagged_dispatch_pairs'])
+            self.assertIsNone(untagged['paired_path_observed'])
             receipt = runner.read(validation)
             receipt["ctp_rows"][0] -= 1
             validation.write_text(json.dumps(receipt))

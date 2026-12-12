@@ -9,7 +9,7 @@ import sys
 
 
 # Keep in sync with include/deep_gemm/mega_moe_timer.hpp.
-TIMER_PROTOCOL_VERSION = 8
+TIMER_PROTOCOL_VERSION = 9
 FIXED_NAMES = [
     'KERNEL_TIMING', 'AIV_METADATA', 'AIC_METADATA_WAIT', 'AIC_END_SYNC',
     'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC', 'AIV_FINAL_REDUCE_POLL',
@@ -25,6 +25,7 @@ DYNAMIC_NAMES_V4 = [
 WORK_FAMILIES = ('AIV_DISPATCH_BLOCK', 'AIV_SWIGLU_TILE', 'AIV_SHARED_SWIGLU_TILE', 'AIV_COMBINE_BLOCK')
 LEGACY_ISSUES = ('AIV_DISPATCH_ISSUE', 'AIV_SWIGLU_ISSUE', 'AIV_SHARED_SWIGLU_ISSUE', 'AIV_COMBINE_ISSUE')
 _REPLACEMENTS = dict(zip(LEGACY_ISSUES, WORK_FAMILIES))
+_ISSUE_NAMES = dict(zip(WORK_FAMILIES, LEGACY_ISSUES))
 DYNAMIC_NAMES = [_REPLACEMENTS.get(name, name) for name in DYNAMIC_NAMES_V4]
 MAX_DYNAMIC_ITER = 8192
 N_CORE_COUNT = 96
@@ -95,7 +96,9 @@ def _decode(raw, rank):
     if len(raw) not in (V4_BUFFER_SIZE, TOTAL_BUFFER_SIZE):
         raise ValueError(f'rank {rank}: expected {V4_BUFFER_SIZE} or {TOTAL_BUFFER_SIZE} int64 values, got {len(raw)}')
     legacy = len(raw) == V4_BUFFER_SIZE
-    protocol = 4 if legacy else TIMER_PROTOCOL_VERSION
+    protocol = 4 if legacy else int(raw[VERSION_OFFSET])
+    if protocol not in ((4,) if legacy else (8, TIMER_PROTOCOL_VERSION)):
+        raise ValueError(f'rank {rank}: unsupported timer version {protocol}')
     dynamic = DYNAMIC_NAMES_V4 if legacy else DYNAMIC_NAMES
     tags = TAG_FAMILIES_V4 if legacy else TAG_FAMILIES
     events = []
@@ -131,7 +134,10 @@ def _decode(raw, rank):
                 raise ValueError(f'rank {rank} lane {lane}: unexpected event {family}')
             tile, rows = None, None
             args = {}
-            if family in WORK_FAMILIES:
+            if family in WORK_FAMILIES and protocol >= 9:
+                # v9 records request issue only; v8 completion tags are not written.
+                family = _ISSUE_NAMES[family]
+            elif family in WORK_FAMILIES:
                 args = _work_tag(raw, core, family, index)
                 if family != 'AIV_SHARED_SWIGLU_TILE':
                     tile = args['m_block']
@@ -234,7 +240,8 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
                        issue='Scalar command issue, not hardware completion',
                        poll='Scalar polling envelopes can include useful work; gaps are not proof of idle hardware',
                        dispatch_sync='payload drain and progress submission; GMM1 issue marks consumer observation',
-                       tags=f'Work spans carry full M/N or pass tags. Early issue/wait tags cover {MAX_TAGGED_ITER} records.',
+                       tags=('Coarse request-issue spans; no completion waits or per-work tags' if protocol >= 9 else
+                             f'Work spans carry full M/N or pass tags. Early issue/wait tags cover {MAX_TAGGED_ITER} records.'),
                        index='sequence within this lane and event family, not a global tile ID'),
                   out, separators=(',', ':'))
         out.write('}\n')
@@ -249,7 +256,7 @@ def main():
     args = parser.parse_args()
     size = args.raw.stat().st_size
     if size not in (V4_BUFFER_SIZE * 8, TOTAL_BUFFER_SIZE * 8):
-        parser.error(f'expected a v4 or v{TIMER_PROTOCOL_VERSION} timer buffer')
+        parser.error(f'expected a v4, v8 or v{TIMER_PROTOCOL_VERSION} timer buffer')
     raw = array('q')
     with args.raw.open('rb') as stream:
         raw.fromfile(stream, size // 8)
