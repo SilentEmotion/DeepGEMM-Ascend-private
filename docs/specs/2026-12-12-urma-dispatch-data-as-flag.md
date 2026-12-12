@@ -48,4 +48,6 @@ commit tail 的位置只依赖根 buffer 的容量和 hidden，不随 view、实
 
 CPU 布局测试覆盖满包、部分包、根/view 地址一致性、关闭 Dispatch 时零额外存储。现有 POD 调度测试检查周边布局和调度兼容性。
 
-CPU 测试不证明 URMA 远端可见性或 device 编译通过。目标 CANN/Ascend 环境仍需编译，以及连续多轮、变更 batch size、skew/尾包的正确性与原始 kernel/task 性能采集。当前不设置性能优于基线的门槛。
+已完成 CANN 9.3 下的设备编译及 16P、bs=1024、H=5120、topk=6、balanced routing 的硬件验证，两版各有 400 个保留样本，16 个 rank 的输出对比均通过。完整条件、结果和限制见 [16P 验证记录](../validation/2026-12-12-urma-dispatch-ep16.md)。
+
+CPU 布局测试不能替代变更 batch size、root/view 容量、skew routing 和部分 packet 的设备测试；这些配置尚未验证。当前不设置性能优于基线的门槛。
