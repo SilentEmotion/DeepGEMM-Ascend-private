@@ -1,4 +1,4 @@
-"""Region X: Flash EP64 Combine URMA with a BF16 check and one v8 trace window."""
+"""Region X: Flash EP64 Combine URMA with a BF16 check and one native trace window."""
 
 import argparse
 import csv
@@ -20,7 +20,7 @@ from zipfile import ZipFile
 
 
 MATRIX = ((1024, "balanced"),)
-WARMUP, SAMPLES, TIMER = 10, 20, 8
+WARMUP, SAMPLES, TIMER = 10, 20, 9
 RETAINED, TRACE_LEAD_IN = 10, 4
 TRACE_ROUND = WARMUP + SAMPLES + TRACE_LEAD_IN + 1
 NODES, LOCAL = 8, 8
@@ -262,7 +262,7 @@ def rank_worker(local_rank, run, package, out):
     cfg = read(run / "manifest.json")
     need(Path(ds.__file__).resolve().parent == package / "deep_gemm" and
          Path(ds._C.__file__).resolve() == package / cfg["native"] and TIMER_PROTOCOL_VERSION == TIMER,
-         "Worker did not load the pinned v8 candidate package")
+         f"Worker did not load the pinned v{TIMER} candidate package")
     torch.set_num_threads(1)
     rank, world, group = init_dist(local_rank, LOCAL)
     need(world == NODES * LOCAL, f"Expected EP64, got EP{world}")
@@ -407,7 +407,7 @@ def audit(run):
             metadata = trace["metadata"]
             protocol = metadata["timer_protocol"]
             expected_visible = metadata.get("visible_event_count", perf["trace_events"])
-            need(protocol in (4, TIMER) and len(events) == expected_visible and
+            need(protocol in (4, 8, TIMER) and len(events) == expected_visible and
                  all(e["pid"] == rank for e in events), f"Invalid trace: {case} rank {rank}")
             with (root / f"{name}_timer.csv").open(encoding="utf-8", newline="") as stream:
                 csv_events = list(csv.DictReader(stream))

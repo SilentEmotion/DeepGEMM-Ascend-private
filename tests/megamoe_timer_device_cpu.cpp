@@ -8,11 +8,12 @@ using namespace deep_gemm::mega_moe;
 
 int main() {
     // Allocate through the first physical core's AIV1 work tags.
-    std::vector<int64_t> data(WORK_TAG_BASE + WORK_TAGS_PER_CORE);
+    std::vector<int64_t> data(TOTAL_BUFFER_SIZE);
     PipelineTimer<false> disabled(data.data(), 0);
     disabled.start(KERNEL_TIMING_IDX);
     disabled.finish(AIC_GMM1_ISSUE, disabled.begin(AIC_GMM1_ISSUE));
     disabled.annotate(AIV_DISPATCH_SYNC, 0, 3);
+    disabled.finish_send(AIV_DISPATCH_PACK, disabled.begin_send(AIV_DISPATCH_PACK));
     disabled.end(KERNEL_TIMING_IDX);
     disabled.flush();
     PipelineTimer<true> null_timer(nullptr, 0);
@@ -45,6 +46,8 @@ int main() {
     sender.complete(AIV_SWIGLU_TILE, cycle, 5, 256, 17);
     sender.complete(AIV_COMBINE_BLOCK, cycle, 3, 4, 0, 1, 0, true);
     sender.complete(AIV_COMBINE_BLOCK, cycle, 3, 4, 0, 2, 0, false);
+    const auto send = sender.begin_send(AIV_DISPATCH_PACK);
+    sender.finish_send(AIV_DISPATCH_PACK, send, 192, 2, 8, 16);
     sender.flush();
     const auto counts = N_TIMING_COUNTER + 2 * DYNAMIC_ITER_PER_CORE;
     assert(data[counts + AIV_DISPATCH_BLOCK] == 1 && data[counts + AIV_COMBINE_BLOCK] == 2);
@@ -53,6 +56,11 @@ int main() {
     const auto combine = WORK_TAG_BASE + 3 * MAX_DYNAMIC_ITER;
     assert(data[combine] == (3LL | (4LL << 40) | (1LL << 50) | (1LL << 56)));
     assert(data[combine + 1] == (3LL | (4LL << 40) | (2LL << 50)));
+    assert(data[SEND_COUNTS_BASE + AIV_DISPATCH_PACK] == 1);
+    const auto send_slot = SEND_TIMING_BASE + AIV_DISPATCH_PACK * MAX_DYNAMIC_ITER * 2;
+    assert(data[send_slot] < data[send_slot + 1]);
+    assert(data[SEND_TAG_BASE + AIV_DISPATCH_PACK * MAX_DYNAMIC_ITER] ==
+           (192LL | (2LL << 16) | (8LL << 32) | (16LL << 48)));
 
     PipelineTimer<true> second(data.data(), 0);
     for (int i = 0; i <= MAX_DYNAMIC_ITER; ++i)

@@ -1368,6 +1368,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 #endif
                                           ) {
     constexpr auto& kConfig = kWorkspace.config;
+    uint32_t dispatch_init_trace = 0;
+    if constexpr (kTimer and kWorkspace.dispatch_urma_write)
+        dispatch_init_trace = timer.begin_send(AIV_DISPATCH_SEND_INIT);
     constexpr bool kSentinel = kLowLatency and kUseSentinelCombine;
     const uint64_t active_bank = kSentinel ? (current_epoch & 1ull) : 0ull;
     constexpr bool kHasSharedExperts = kConfig.num_shared_experts > 0;
@@ -1819,6 +1822,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
     uint32_t dispatch_expert = kWorkspace.dispatch_urma_write ? core_idx : kConfig.num_experts;
     uint32_t dispatch_row = 0;
+    bool dispatch_trace_started = false;
+    uint32_t dispatch_source_trace = MAX_DYNAMIC_ITER, dispatch_peer_trace = MAX_DYNAMIC_ITER;
     const auto advance_dispatch_send = [&]() __aicore__ {
 #if DEEP_GEMM_COMBINE_URMA
         if constexpr (kWorkspace.dispatch_urma_write) {
@@ -1829,20 +1834,46 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     dispatch_expert += kNumAICores;
                     continue;
                 }
+                if constexpr (kTimer) {
+                    if (not dispatch_trace_started) {
+                        dispatch_source_trace = timer.begin_send(AIV_DISPATCH_SOURCE_WAIT);
+                        dispatch_trace_started = true;
+                    }
+                }
                 if (asc_load_dev(kWorkspace.dispatch_source_epoch.get_ptr(buffer, dispatch_expert)) != current_epoch)
                     return false;
                 asc_sync_data_barrier(DSB_DDR);
                 const uint32_t total = asc_load_dev(kWorkspace.dispatch_source_rows.get_ptr(buffer, dispatch_expert));
+                if constexpr (kTimer) {
+                    // End is when AIV1 observes ready, not the producer's publication timestamp.
+                    timer.finish_send(AIV_DISPATCH_SOURCE_WAIT, dispatch_source_trace, dispatch_expert,
+                                      dispatch_row / layout::kDispatchChunkRows, peer,
+                                      min(layout::kDispatchChunkRows, total - dispatch_row));
+                    dispatch_source_trace = MAX_DYNAMIC_ITER;
+                }
                 if (dispatch_row == total) {
                     dispatch_expert += kNumAICores;
                     dispatch_row = 0;
+                    if constexpr (kTimer)
+                        dispatch_trace_started = false;
                     continue;
                 }
                 const auto peer_base = layout::SymBuffer::map(buffer, peer, ub_offsets.ptr());
-                if (asc_load_dev(&kWorkspace.retired.get_ptr(peer_base)->epoch) < current_epoch - 1)
+                if (asc_load_dev(&kWorkspace.retired.get_ptr(peer_base)->epoch) < current_epoch - 1) {
+                    if constexpr (kTimer)
+                        if (dispatch_peer_trace == MAX_DYNAMIC_ITER)
+                            dispatch_peer_trace = timer.begin_send(AIV_DISPATCH_PEER_WAIT);
                     return false;
-
+                }
                 const uint32_t count = min(layout::kDispatchChunkRows, total - dispatch_row);
+                uint32_t dispatch_pack_trace = 0;
+                if constexpr (kTimer) {
+                    timer.finish_send(AIV_DISPATCH_PEER_WAIT, dispatch_peer_trace, dispatch_expert,
+                                      dispatch_row / layout::kDispatchChunkRows, peer, count);
+                    dispatch_peer_trace = MAX_DYNAMIC_ITER;
+                    dispatch_pack_trace = timer.begin_send(AIV_DISPATCH_PACK);
+                }
+
                 const uint64_t packet_idx = uint64_t{dispatch_expert} * kWorkspace.dispatch_chunks_per_expert +
                     dispatch_row / layout::kDispatchChunkRows;
                 const auto packet = kWorkspace.dispatch_send.get_ptr(buffer, packet_idx * kWorkspace.dispatch_packet_bytes);
@@ -1874,6 +1905,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 const auto commit = reinterpret_cast<__gm__ uint64_t*>(packet + kWorkspace.dispatch_commit_offset);
                 asc_store_dev(commit, current_epoch);
                 asc_sync_data_barrier(DSB_DDR);
+                uint32_t dispatch_write_trace = 0;
+                if constexpr (kTimer) {
+                    timer.finish_send(AIV_DISPATCH_PACK, dispatch_pack_trace, dispatch_expert,
+                                      dispatch_row / layout::kDispatchChunkRows, peer, count);
+                    dispatch_write_trace = timer.begin_send(AIV_DISPATCH_WRITE_ISSUE);
+                }
 
                 // Leave the older Combine prefix on the same SQ; the packet tail checkpoints it.
                 submit_urma(false);
@@ -1890,10 +1927,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 // Keep the tail as a separate SO WRITE: a tail in the payload WRITE
                 // alone cannot prove that earlier bytes of that WRITE are visible.
                 submit_urma(true, true);
+                if constexpr (kTimer)
+                    timer.finish_send(AIV_DISPATCH_WRITE_ISSUE, dispatch_write_trace, dispatch_expert,
+                                      dispatch_row / layout::kDispatchChunkRows, peer, count);
                 if (jetty_state->head - jetty_state->start_head + 6 >= jetty_state->sq_depth or
                     jetty_state->completions - jetty_state->completed + 1 >= jetty_state->cq_depth)
                     retire_urma();
                 dispatch_row += count;
+                if constexpr (kTimer)
+                    // The next turn may only retire this expert; it is not another packet.
+                    dispatch_trace_started = dispatch_row == total;
                 return true;
             }
         }
@@ -2304,6 +2347,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             v4_begin = v4_end;
         }
     };
+    if constexpr (kTimer and kWorkspace.dispatch_urma_write)
+        timer.finish_send(AIV_DISPATCH_SEND_INIT, dispatch_init_trace);
     comm::wait_until([&]() __aicore__ {
         const uint32_t prev_pull_blk = pull.pool_block_idx, prev_pull_m = pull.m_idx_in_block;
         const uint32_t prev_epi_done = epi.num_completed_gemms, prev_epi_m = epi.m_idx_in_block;

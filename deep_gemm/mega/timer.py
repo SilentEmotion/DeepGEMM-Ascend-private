@@ -9,7 +9,7 @@ import sys
 
 
 # Keep in sync with include/deep_gemm/mega_moe_timer.hpp.
-TIMER_PROTOCOL_VERSION = 8
+TIMER_PROTOCOL_VERSION = 9
 FIXED_NAMES = [
     'KERNEL_TIMING', 'AIV_METADATA', 'AIC_METADATA_WAIT', 'AIC_END_SYNC',
     'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC', 'AIV_FINAL_REDUCE_POLL',
@@ -39,12 +39,21 @@ TAGS_PER_CORE = len(TAG_FAMILIES) * MAX_TAGGED_ITER
 V4_BUFFER_SIZE = N_TIMING_COUNT_END + N_CORE_COUNT * len(TAG_FAMILIES_V4) * MAX_TAGGED_ITER
 WORK_TAG_BASE = N_TIMING_COUNT_END + N_CORE_COUNT * TAGS_PER_CORE
 WORK_TAGS_PER_CORE = len(WORK_FAMILIES) * MAX_DYNAMIC_ITER
-TOTAL_BUFFER_SIZE = WORK_TAG_BASE + (N_CORE_COUNT // 3) * WORK_TAGS_PER_CORE
+V8_BUFFER_SIZE = WORK_TAG_BASE + (N_CORE_COUNT // 3) * WORK_TAGS_PER_CORE
+SEND_NAMES = ('AIV_DISPATCH_SEND_INIT', 'AIV_DISPATCH_SOURCE_WAIT', 'AIV_DISPATCH_PEER_WAIT',
+              'AIV_DISPATCH_PACK', 'AIV_DISPATCH_WRITE_ISSUE')
+SEND_TIMING_BASE = V8_BUFFER_SIZE
+SEND_COUNTERS_PER_CORE = len(SEND_NAMES) * MAX_DYNAMIC_ITER * 2
+SEND_COUNTS_BASE = SEND_TIMING_BASE + (N_CORE_COUNT // 3) * SEND_COUNTERS_PER_CORE
+SEND_TAG_BASE = SEND_COUNTS_BASE + (N_CORE_COUNT // 3) * len(SEND_NAMES)
+SEND_TAGS_PER_CORE = len(SEND_NAMES) * MAX_DYNAMIC_ITER
+TOTAL_BUFFER_SIZE = SEND_TAG_BASE + (N_CORE_COUNT // 3) * SEND_TAGS_PER_CORE
 VERSION_OFFSET = COUNTERS_PER_CORE - 1
 CYCLES_PER_US = 1000  # asc_get_system_cycle uses the 1 GHz system counter.
 
 LANES = ('AIC', 'AIV0', 'AIV1')
-TRACKS = ('AIC_0', 'AIV_0', 'AIV_1_Dispatch', 'AIV_1_SwiGLU', 'AIV_1_Combine')
+TRACKS_V8 = ('AIC_0', 'AIV_0', 'AIV_1_Dispatch', 'AIV_1_SwiGLU', 'AIV_1_Combine')
+TRACKS = ('AIC_0', 'AIV_0', 'AIV_1_Dispatch_Recv', 'AIV_1_SwiGLU', 'AIV_1_Combine', 'AIV_1_Dispatch_Send')
 WORK_TRACK = dict(zip(WORK_FAMILIES, (2, 3, 3, 4)))
 AIV0_ONLY = {'AIV_METADATA', 'AIV_GMM1_PROLOGUE_ISSUE', 'AIV_GMM2_PROLOGUE_ISSUE'}
 AIV_BOTH = {'AIV_REDUCE_ISSUE', 'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC', 'AIV_FINAL_REDUCE_POLL'}
@@ -92,10 +101,10 @@ def _work_tag(raw, core, family, index):
 
 
 def _decode(raw, rank):
-    if len(raw) not in (V4_BUFFER_SIZE, TOTAL_BUFFER_SIZE):
-        raise ValueError(f'rank {rank}: expected {V4_BUFFER_SIZE} or {TOTAL_BUFFER_SIZE} int64 values, got {len(raw)}')
+    if len(raw) not in (V4_BUFFER_SIZE, V8_BUFFER_SIZE, TOTAL_BUFFER_SIZE):
+        raise ValueError(f'rank {rank}: expected {V4_BUFFER_SIZE}, {V8_BUFFER_SIZE} or {TOTAL_BUFFER_SIZE} int64 values, got {len(raw)}')
     legacy = len(raw) == V4_BUFFER_SIZE
-    protocol = 4 if legacy else TIMER_PROTOCOL_VERSION
+    protocol = 4 if legacy else 8 if len(raw) == V8_BUFFER_SIZE else TIMER_PROTOCOL_VERSION
     dynamic = DYNAMIC_NAMES_V4 if legacy else DYNAMIC_NAMES
     tags = TAG_FAMILIES_V4 if legacy else TAG_FAMILIES
     events = []
@@ -156,6 +165,22 @@ def _decode(raw, rank):
             offset = len(FIXED_NAMES) + event_type * MAX_DYNAMIC_ITER
             for index in range(count):
                 record(family, index, offset + index)
+        if protocol >= 9 and lane_idx == 2:
+            for event_type, family in enumerate(SEND_NAMES):
+                count = int(raw[SEND_COUNTS_BASE + core * len(SEND_NAMES) + event_type])
+                if not 0 <= count <= MAX_DYNAMIC_ITER:
+                    raise ValueError(f'rank {rank} core {core}: {family} count {count} exceeds capacity; refusing a truncated trace')
+                for index in range(count):
+                    slot = core * SEND_COUNTERS_PER_CORE + (event_type * MAX_DYNAMIC_ITER + index) * 2
+                    start, end = int(raw[SEND_TIMING_BASE + slot]), int(raw[SEND_TIMING_BASE + slot + 1])
+                    if not first <= start <= end <= last:
+                        raise ValueError(f'rank {rank} core {core}: invalid {family}[{index}] range {start}, {end}')
+                    tag = int(raw[SEND_TAG_BASE + core * SEND_TAGS_PER_CORE + event_type * MAX_DYNAMIC_ITER + index])
+                    expert, chunk, peer, rows = ((tag >> shift) & 0xffff for shift in (0, 16, 32, 48))
+                    if tag < 0 or rows > 16 or (family in SEND_NAMES[2:] and rows == 0):
+                        raise ValueError(f'rank {rank} core {core}: invalid {family}[{index}] send tag {tag}')
+                    args = {} if family == SEND_NAMES[0] else dict(expert=expert, chunk=chunk, peer=peer, rows=rows)
+                    events.append((rank, core, 'AIV1', family, index, start, end, None, None, args))
     return protocol, events
 
 
@@ -169,12 +194,13 @@ def _track(lane, family):
         return None if family.endswith('_WAIT') else 0
     if lane == 'AIV0':
         return 1
-    return WORK_TRACK.get(_REPLACEMENTS.get(family, family))
+    return 5 if family in SEND_NAMES else WORK_TRACK.get(_REPLACEMENTS.get(family, family))
 
 
 def export_trace(raw, directory, rank=0, clock_alignment=None):
     """Write a lossless cycle CSV and compact Chrome/Perfetto JSON for one rank."""
     protocol, events = _decode(raw, rank)
+    tracks = TRACKS if protocol >= 9 else TRACKS_V8
     offset = clock_alignment['offset_cycles'] if clock_alignment else 0
     origin = clock_alignment['reference_cycle'] if clock_alignment else min(event[5] for event in events)
     directory = Path(directory)
@@ -182,7 +208,7 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
     stem = f'rank{rank:04d}_timer'
     with (directory / f'{stem}.csv').open('w', encoding='utf-8', newline='') as out:
         writer = csv.writer(out)
-        details = ('m_block', 'n_block', 'pass_id', 'rows', 'dispatch_pairs', 'completion')
+        details = ('m_block', 'n_block', 'pass_id', 'rows', 'dispatch_pairs', 'completion', 'expert', 'chunk', 'peer')
         writer.writerow(('rank', 'core', 'lane', 'family', 'local_index', 'start_cycle', 'end_cycle',
                          'routed_tile', 'dispatch_rows', 'category', *details))
         for event in events:
@@ -191,9 +217,9 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
     with (directory / f'{stem}.json').open('w', encoding='utf-8') as out:
         # Stream JSON records: don't keep a second full list of Python event objects.
         out.write('{"traceEvents":[')
-        for lane in range(N_CORE_COUNT // len(LANES) * len(TRACKS)):
-            core, lane_idx = divmod(lane, len(TRACKS))
-            label = TRACKS[lane_idx]
+        for lane in range(N_CORE_COUNT // len(LANES) * len(tracks)):
+            core, lane_idx = divmod(lane, len(tracks))
+            label = tracks[lane_idx]
             for name, args in (('thread_name', {'name': f'group_{core:02d}_{label}'}),
                                ('thread_sort_index', {'sort_index': lane})):
                 if lane or name != 'thread_name':
@@ -205,7 +231,7 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
             if track is None:
                 continue
             name = family if index < 0 else f'{family}_{index}'
-            tid = core * len(TRACKS) + track
+            tid = core * len(tracks) + track
             duration = (end - start) / CYCLES_PER_US
             event = dict(ph='X', name=name, cat=category(family), pid=rank, tid=tid,
                          ts=(start + offset - origin) / CYCLES_PER_US)
@@ -234,6 +260,9 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
                        issue='Scalar command issue, not hardware completion',
                        poll='Scalar polling envelopes can include useful work; gaps are not proof of idle hardware',
                        dispatch_sync='payload drain and progress submission; GMM1 issue marks consumer observation',
+                       dispatch_send='Source wait ends at AIV1 ready observation, not AIV0 publication. '
+                                     'Pack includes local MTE3 completion. Write issue ends after doorbell submission, not remote completion. '
+                                     'Peer wait protects previous inbox readers.',
                        tags=f'Work spans carry full M/N or pass tags. Early issue/wait tags cover {MAX_TAGGED_ITER} records.',
                        index='sequence within this lane and event family, not a global tile ID'),
                   out, separators=(',', ':'))
@@ -248,8 +277,8 @@ def main():
     parser.add_argument('--rank', default=0, type=int)
     args = parser.parse_args()
     size = args.raw.stat().st_size
-    if size not in (V4_BUFFER_SIZE * 8, TOTAL_BUFFER_SIZE * 8):
-        parser.error(f'expected a v4 or v{TIMER_PROTOCOL_VERSION} timer buffer')
+    if size not in (V4_BUFFER_SIZE * 8, V8_BUFFER_SIZE * 8, TOTAL_BUFFER_SIZE * 8):
+        parser.error(f'expected a v4, v8 or v{TIMER_PROTOCOL_VERSION} timer buffer')
     raw = array('q')
     with args.raw.open('rb') as stream:
         raw.fromfile(stream, size // 8)

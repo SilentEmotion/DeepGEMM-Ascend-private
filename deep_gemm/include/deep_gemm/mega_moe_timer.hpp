@@ -1,8 +1,8 @@
 #pragma once
 
 namespace AscendTimer {
-// v8: AIV1 completion spans with full M-block/tile identities. v4 used per-issue slots.
-constexpr int TIMER_PROTOCOL_VERSION = 8;
+// v9 appends Dispatch send records; existing v8 lane and work-tag offsets stay fixed.
+constexpr int TIMER_PROTOCOL_VERSION = 9;
 enum FixedTiming {
     KERNEL_TIMING_IDX,
     AIV_METADATA,
@@ -48,7 +48,21 @@ constexpr int TAG_FAMILY_COUNT = 3;
 constexpr int TAGS_PER_CORE = TAG_FAMILY_COUNT * MAX_TAGGED_ITER;
 constexpr int WORK_TAG_BASE = N_TIMING_COUNT_END + N_CORE_COUNT * TAGS_PER_CORE;
 constexpr int WORK_TAGS_PER_CORE = 4 * MAX_DYNAMIC_ITER;
-constexpr int TOTAL_BUFFER_SIZE = WORK_TAG_BASE + (N_CORE_COUNT / 3) * WORK_TAGS_PER_CORE;
+constexpr int V8_BUFFER_SIZE = WORK_TAG_BASE + (N_CORE_COUNT / 3) * WORK_TAGS_PER_CORE;
+enum DispatchSendTimingType {
+    AIV_DISPATCH_SEND_INIT,
+    AIV_DISPATCH_SOURCE_WAIT,
+    AIV_DISPATCH_PEER_WAIT,
+    AIV_DISPATCH_PACK,
+    AIV_DISPATCH_WRITE_ISSUE,
+    DISPATCH_SEND_TYPE_COUNT
+};
+constexpr int SEND_TIMING_BASE = V8_BUFFER_SIZE;
+constexpr int SEND_COUNTERS_PER_CORE = DISPATCH_SEND_TYPE_COUNT * MAX_DYNAMIC_ITER * 2;
+constexpr int SEND_COUNTS_BASE = SEND_TIMING_BASE + (N_CORE_COUNT / 3) * SEND_COUNTERS_PER_CORE;
+constexpr int SEND_TAG_BASE = SEND_COUNTS_BASE + (N_CORE_COUNT / 3) * DISPATCH_SEND_TYPE_COUNT;
+constexpr int SEND_TAGS_PER_CORE = DISPATCH_SEND_TYPE_COUNT * MAX_DYNAMIC_ITER;
+constexpr int TOTAL_BUFFER_SIZE = SEND_TAG_BASE + (N_CORE_COUNT / 3) * SEND_TAGS_PER_CORE;
 constexpr int VERSION_OFFSET = COUNTERS_PER_CORE - 1;
 static_assert(VERSION_OFFSET >= (FIXED_TIMING_COUNT + DYNAMIC_TYPE_COUNT_ENUM * MAX_DYNAMIC_ITER) * 2);
 }

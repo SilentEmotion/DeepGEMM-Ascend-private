@@ -11,6 +11,7 @@ class PipelineTimer {
     __gm__ int64_t* data_;
     uint32_t lane_;
     uint32_t counts_[DYNAMIC_TYPE_COUNT_ENUM]{};
+    uint32_t send_counts_[DISPATCH_SEND_TYPE_COUNT]{};
 
     __aicore__ void write(uint32_t slot, bool end) {
         asc_store_dev(data_ + lane_ * COUNTERS_PER_CORE + 2 * slot + end,
@@ -45,6 +46,24 @@ public:
             asc_store_dev(data_ + N_TIMING_COUNT_END + lane_ * TAGS_PER_CORE + family * MAX_TAGGED_ITER + index,
                           (static_cast<int64_t>(routed_tile) + 1) * 2);
     }
+    __aicore__ uint32_t begin_send(DispatchSendTimingType type) {
+        if (data_ == nullptr or lane_ >= N_CORE_COUNT or lane_ % 3 != 2)
+            return MAX_DYNAMIC_ITER;
+        const uint32_t index = send_counts_[type]++;
+        if (index < MAX_DYNAMIC_ITER)
+            asc_store_dev(data_ + SEND_TIMING_BASE + (lane_ / 3) * SEND_COUNTERS_PER_CORE +
+                          (type * MAX_DYNAMIC_ITER + index) * 2, static_cast<int64_t>(asc_get_system_cycle()));
+        return index;
+    }
+    __aicore__ void finish_send(DispatchSendTimingType type, uint32_t index,
+                               uint32_t expert = 0, uint32_t chunk = 0, uint32_t peer = 0, uint32_t rows = 0) {
+        if (data_ == nullptr or lane_ >= N_CORE_COUNT or lane_ % 3 != 2 or index >= MAX_DYNAMIC_ITER)
+            return;
+        asc_store_dev(data_ + SEND_TIMING_BASE + (lane_ / 3) * SEND_COUNTERS_PER_CORE +
+                      (type * MAX_DYNAMIC_ITER + index) * 2 + 1, static_cast<int64_t>(asc_get_system_cycle()));
+        const int64_t tag = int64_t{expert} | (int64_t{chunk} << 16) | (int64_t{peer} << 32) | (int64_t{rows} << 48);
+        asc_store_dev(data_ + SEND_TAG_BASE + (lane_ / 3) * SEND_TAGS_PER_CORE + type * MAX_DYNAMIC_ITER + index, tag);
+    }
     // One record per nonempty visit. A mixed M-block may be visited twice.
     __aicore__ void complete(DynamicTimingType type, int64_t start, uint32_t block, uint32_t rows,
                              uint32_t n = 0, uint32_t pass = 0, uint32_t pairs = 0, bool urma = false) {
@@ -71,6 +90,10 @@ public:
         for (uint32_t i = 0; i < DYNAMIC_TYPE_COUNT_ENUM; ++i)
             asc_store_dev(data_ + N_TIMING_COUNTER + lane_ * DYNAMIC_ITER_PER_CORE + i,
                           static_cast<int64_t>(counts_[i]));
+        if (lane_ % 3 == 2)
+            for (uint32_t i = 0; i < DISPATCH_SEND_TYPE_COUNT; ++i)
+                asc_store_dev(data_ + SEND_COUNTS_BASE + (lane_ / 3) * DISPATCH_SEND_TYPE_COUNT + i,
+                              static_cast<int64_t>(send_counts_[i]));
         // 主机在 kernel/stream 完成后读取；不为 timer 额外 drain。
         asc_store_dev(data_ + lane_ * COUNTERS_PER_CORE + VERSION_OFFSET, int64_t{TIMER_PROTOCOL_VERSION});
     }
@@ -85,6 +108,8 @@ public:
     __aicore__ uint32_t begin(DynamicTimingType) { return 0; }
     __aicore__ void finish(DynamicTimingType, uint32_t) {}
     __aicore__ void annotate(DynamicTimingType, uint32_t, uint32_t) {}
+    __aicore__ uint32_t begin_send(DispatchSendTimingType) { return 0; }
+    __aicore__ void finish_send(DispatchSendTimingType, uint32_t, uint32_t = 0, uint32_t = 0, uint32_t = 0, uint32_t = 0) {}
     __aicore__ void flush() {}
 };
 
