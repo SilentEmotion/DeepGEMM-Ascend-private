@@ -179,9 +179,9 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
 #if DEEP_GEMM_PACKED_COMBINE
         // Each core already scans all routes. Count earlier experts during that
         // scan so the compact return layout needs no cross-core prefix barrier.
-        __ubuf__ uint32_t ub_return_prefix;
+        alignas(32) __ubuf__ uint32_t ub_return_prefix[1];
         if (thread_idx == 0)
-            ub_return_prefix = 0;
+            ub_return_prefix[0] = 0;
         uint32_t earlier = 0;
 #endif
         // Zero this core's expert counters
@@ -234,7 +234,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             if (expert_begin != 0) {
                 const uint32_t warp_earlier = asc_reduce_add(earlier);
                 if (thread_idx % kNumThreadsPerWarp == 0)
-                    asc_atomic_add(&ub_return_prefix, warp_earlier);
+                    asc_atomic_add(ub_return_prefix, warp_earlier);
             }
 #endif
         }
@@ -293,7 +293,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             const auto token_topk_idx_ptr = expert_token_topk_idx + static_cast<uint64_t>(expert_idx) * kConfig.num_src_slots_per_expert;
 
 #if DEEP_GEMM_PACKED_COMBINE
-            uint32_t return_base = ub_return_prefix;
+            uint32_t return_base = ub_return_prefix[0];
             for (uint32_t e = expert_begin; e < expert_idx; ++e)
                 return_base += ub_expert_send_count[e];
 #endif
