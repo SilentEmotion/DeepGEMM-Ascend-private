@@ -1632,10 +1632,14 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     const uint64_t packet_idx = (static_cast<uint64_t>(src_rank_idx) *
                         (kConfig.num_experts / kConfig.num_ranks) + pull.expert.local_expert_idx) *
                         kWorkspace.dispatch_chunks_per_expert + src_slot_idx / layout::kDispatchChunkRows;
-                    if (asc_load_dev(kWorkspace.dispatch_ready.get_ptr(buffer, packet_idx)) != current_epoch)
+                    inbox_packet = kWorkspace.dispatch_inbox.get_ptr(buffer, packet_idx * kWorkspace.dispatch_packet_bytes);
+                    // Poll the packet itself. The final SO WRITE releases its
+                    // activation and scale payload; no separate ready array.
+                    const auto commit = reinterpret_cast<__gm__ uint64_t*>(
+                        inbox_packet + kWorkspace.dispatch_commit_offset);
+                    if (asc_load_dev(commit) != current_epoch)
                         return;
                     asc_sync_data_barrier(DSB_DDR);
-                    inbox_packet = kWorkspace.dispatch_inbox.get_ptr(buffer, packet_idx * kWorkspace.dispatch_packet_bytes);
                     const uint32_t source_begin = src_rank_idx == 0 ? 0 : pull.src_m_end[src_rank_idx - 1];
                     inbox_rows = min(layout::kDispatchChunkRows, pull.src_m_end[src_rank_idx] - source_begin -
                         src_slot_idx / layout::kDispatchChunkRows * layout::kDispatchChunkRows);
@@ -1726,8 +1730,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if constexpr (kWorkspace.dispatch_urma_write) {
                 if (inbox_input) {
                     const uint32_t row = src_slot_idx % layout::kDispatchChunkRows;
-                    token_input = reinterpret_cast<__gm__ float8_e4m3_t*>(inbox_packet + 32) + uint64_t{row} * kConfig.hidden;
-                    scale_input = reinterpret_cast<__gm__ int16_t*>(inbox_packet + 32 + uint64_t{inbox_rows} * kConfig.hidden) +
+                    token_input = reinterpret_cast<__gm__ float8_e4m3_t*>(inbox_packet) + uint64_t{row} * kConfig.hidden;
+                    scale_input = reinterpret_cast<__gm__ int16_t*>(inbox_packet + uint64_t{inbox_rows} * kConfig.hidden) +
                         uint64_t{row} * kConfig.num_input_sf_pairs;
                 }
             }
@@ -1842,8 +1846,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 const uint64_t packet_idx = uint64_t{dispatch_expert} * kWorkspace.dispatch_chunks_per_expert +
                     dispatch_row / layout::kDispatchChunkRows;
                 const auto packet = kWorkspace.dispatch_send.get_ptr(buffer, packet_idx * kWorkspace.dispatch_packet_bytes);
-                const auto x = reinterpret_cast<__gm__ float8_e4m3_t*>(packet + 32);
-                const auto sf = reinterpret_cast<__gm__ int16_t*>(packet + 32 + uint64_t{count} * kConfig.hidden);
+                const auto x = reinterpret_cast<__gm__ float8_e4m3_t*>(packet);
+                const auto sf = reinterpret_cast<__gm__ int16_t*>(packet + uint64_t{count} * kConfig.hidden);
                 const auto routes = kWorkspace.expert_token_topk_idx.get_ptr(buffer,
                     uint64_t{dispatch_expert} * kConfig.num_src_slots_per_expert + dispatch_row);
 
@@ -1867,21 +1871,24 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 }
                 notify<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
                 wait_for_stores();
-                asc_store_dev(reinterpret_cast<__gm__ uint64_t*>(packet), current_epoch);
+                const auto commit = reinterpret_cast<__gm__ uint64_t*>(packet + kWorkspace.dispatch_commit_offset);
+                asc_store_dev(commit, current_epoch);
                 asc_sync_data_barrier(DSB_DDR);
 
-                // Leave the older Combine prefix on the same SQ; ready will checkpoint it.
+                // Leave the older Combine prefix on the same SQ; the packet tail checkpoints it.
                 submit_urma(false);
                 jetty.begin_stage(jetty_state->head);
                 const uint64_t remote_packet = (uint64_t{rank_idx} * experts_per_rank + dispatch_expert % experts_per_rank) *
                     kWorkspace.dispatch_chunks_per_expert + dispatch_row / layout::kDispatchChunkRows;
                 const uint64_t payload_bytes = uint64_t{count} * (kConfig.hidden + kConfig.num_input_sf_pairs * sizeof(int16_t));
                 jetty_state->head = jetty.write_at(jetty_state->head, peer,
-                    kWorkspace.dispatch_inbox.offset + remote_packet * kWorkspace.dispatch_packet_bytes + 32,
-                    packet + 32, payload_bytes);
+                    kWorkspace.dispatch_inbox.offset + remote_packet * kWorkspace.dispatch_packet_bytes,
+                    packet, payload_bytes);
                 jetty_state->head = jetty.write_at(jetty_state->head, peer,
-                    kWorkspace.dispatch_ready.offset + remote_packet * kL2SectorBytes, packet, sizeof(uint64_t));
-                // This real ready WRITE fences both kinds of preceding work on the shared SQ.
+                    kWorkspace.dispatch_inbox.offset + remote_packet * kWorkspace.dispatch_packet_bytes +
+                        kWorkspace.dispatch_commit_offset, commit, sizeof(uint64_t));
+                // Keep the tail as a separate SO WRITE: a tail in the payload WRITE
+                // alone cannot prove that earlier bytes of that WRITE are visible.
                 submit_urma(true, true);
                 if (jetty_state->head - jetty_state->start_head + 6 >= jetty_state->sq_depth or
                     jetty_state->completions - jetty_state->completed + 1 >= jetty_state->cq_depth)
