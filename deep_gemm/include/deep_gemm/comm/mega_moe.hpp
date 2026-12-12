@@ -2,6 +2,7 @@
 
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/layout/mega_moe.hpp>
+#include <deep_gemm/mega_moe_timer.hpp>
 
 #include <c_api/asc_simd.h>
 #include <simt_api/device_functions.h>
@@ -144,16 +145,18 @@ __aicore__ inline uint32_t build_pod_v4_schedule(__gm__ uint8_t* buffer, uint32_
 }
 
 // Dispatch, source prefixes, and optional reverse mapping share one VF lifetime
-template <const auto& kWorkspace, bool kLowLatency>
+template <const auto& kWorkspace, bool kLowLatency, bool kTimer>
 __simt_vf__ __aicore__ __launch_bounds__(layout::kNumDispatchThreads)
 void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx, uint32_t core_idx,
-                     __ubuf__ const int64_t* ub_offsets, __gm__ int32_t* cumulative_local_expert_recv_stats) {
+                     __ubuf__ const int64_t* ub_offsets, __gm__ int32_t* cumulative_local_expert_recv_stats,
+                     __gm__ int64_t* timer_data, int64_t metadata_epoch) {
     constexpr auto& kConfig = kWorkspace.config;
     constexpr uint32_t kNumExpertsPerRank = kConfig.num_experts / kConfig.num_ranks;
     constexpr uint32_t kNumCountsPerSector = kL2SectorBytes / sizeof(uint32_t);
     // Cover destination ranks and one expert per sending thread group, within the core budget.
     const uint32_t num_metadata_cores = min(max(kConfig.num_ranks, simt::ceil_div(kConfig.num_experts, kNumCountsPerSector)), kNumAICores);
     const uint32_t thread_idx = threadIdx.x;
+    static_assert(layout::kNumDispatchThreads / kNumThreadsPerWarp == AscendTimer::METADATA_SEND_WARPS);
 
     alignas(32) __ubuf__ uint64_t ub_meta_bank[4];
     if constexpr (kLowLatency) {
@@ -235,6 +238,11 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         // Retire each core's staging before reading the expert counts and slots.
         asc_threadfence();
         asc_syncthreads();
+        if constexpr (kTimer) {
+            if (thread_idx == 0)
+                asc_stcg(timer_data + AscendTimer::WORK_TAG_BASE + core_idx * AscendTimer::WORK_TAGS_PER_CORE +
+                             AscendTimer::METADATA_FLAGS_OFFSET, metadata_epoch);
+        }
         if (core_idx == 0 and thread_idx == 0) {
             *kWorkspace.dispatch_epoch.get_ptr(buffer) = next_epoch;
             if constexpr (not kLowLatency)
@@ -308,6 +316,17 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             asc_threadfence();
             asc_syncthreads();
             send_counts();
+        }
+    } else if constexpr (kTimer) {
+        if (thread_idx == 0)
+            asc_stcg(timer_data + AscendTimer::WORK_TAG_BASE + core_idx * AscendTimer::WORK_TAGS_PER_CORE +
+                         AscendTimer::METADATA_FLAGS_OFFSET, metadata_epoch);
+    }
+    if constexpr (kTimer) {
+        if (thread_idx % kNumThreadsPerWarp == 0) {
+            // Each warp publishes its own completion, including cores with no outgoing work.
+            asc_stcg(timer_data + AscendTimer::WORK_TAG_BASE + core_idx * AscendTimer::WORK_TAGS_PER_CORE +
+                         AscendTimer::METADATA_FLAGS_OFFSET + 1 + thread_idx / kNumThreadsPerWarp, metadata_epoch);
         }
     }
 

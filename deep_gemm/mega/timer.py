@@ -9,7 +9,7 @@ import sys
 
 
 # Keep in sync with include/deep_gemm/mega_moe_timer.hpp.
-TIMER_PROTOCOL_VERSION = 9
+TIMER_PROTOCOL_VERSION = 10
 FIXED_NAMES = [
     'KERNEL_TIMING', 'AIV_METADATA', 'AIC_METADATA_WAIT', 'AIC_END_SYNC',
     'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC', 'AIV_FINAL_REDUCE_POLL',
@@ -40,6 +40,10 @@ TAGS_PER_CORE = len(TAG_FAMILIES) * MAX_TAGGED_ITER
 V4_BUFFER_SIZE = N_TIMING_COUNT_END + N_CORE_COUNT * len(TAG_FAMILIES_V4) * MAX_TAGGED_ITER
 WORK_TAG_BASE = N_TIMING_COUNT_END + N_CORE_COUNT * TAGS_PER_CORE
 WORK_TAGS_PER_CORE = len(WORK_FAMILIES) * MAX_DYNAMIC_ITER
+# v10 reuses the v9-unused work-tag region for two scalar-observed boundaries
+# followed by SIMT milestone flags. The raw allocation and all old offsets stay fixed.
+METADATA_BOUNDARIES_PER_CORE = 2
+METADATA_PARTITIONS = ('AIV_METADATA_ROUTE_SCAN', 'AIV_METADATA_SEND', 'AIV_METADATA_RECV_PREFIX')
 TOTAL_BUFFER_SIZE = WORK_TAG_BASE + (N_CORE_COUNT // 3) * WORK_TAGS_PER_CORE
 VERSION_OFFSET = COUNTERS_PER_CORE - 1
 CYCLES_PER_US = 1000  # asc_get_system_cycle uses the 1 GHz system counter.
@@ -59,6 +63,8 @@ def allocate_timer(device):
 
 
 def category(family):
+    if family in METADATA_PARTITIONS:
+        return 'time_partition'
     if family in WORK_FAMILIES:
         return 'completion'
     if family.endswith('_ISSUE'):
@@ -97,7 +103,7 @@ def _decode(raw, rank):
         raise ValueError(f'rank {rank}: expected {V4_BUFFER_SIZE} or {TOTAL_BUFFER_SIZE} int64 values, got {len(raw)}')
     legacy = len(raw) == V4_BUFFER_SIZE
     protocol = 4 if legacy else int(raw[VERSION_OFFSET])
-    if protocol not in ((4,) if legacy else (8, TIMER_PROTOCOL_VERSION)):
+    if protocol not in ((4,) if legacy else (8, 9, TIMER_PROTOCOL_VERSION)):
         raise ValueError(f'rank {rank}: unsupported timer version {protocol}')
     dynamic = DYNAMIC_NAMES_V4 if legacy else DYNAMIC_NAMES
     tags = TAG_FAMILIES_V4 if legacy else TAG_FAMILIES
@@ -154,6 +160,17 @@ def _decode(raw, rank):
 
         for slot, family in enumerate(FIXED_NAMES):
             record(family, -1, slot, optional=slot != 0)
+        if protocol >= 10 and lane_idx == 1:
+            metadata_slot = FIXED_NAMES.index('AIV_METADATA') * 2
+            start, end = int(raw[base + metadata_slot]), int(raw[base + metadata_slot + 1])
+            if start or end:
+                boundary_base = WORK_TAG_BASE + core * WORK_TAGS_PER_CORE
+                cuts = [start, *(int(raw[boundary_base + i]) for i in range(METADATA_BOUNDARIES_PER_CORE)), end]
+                if not all(left <= right for left, right in zip(cuts, cuts[1:])):
+                    raise ValueError(f'rank {rank} lane {lane}: invalid metadata boundaries {cuts}')
+                for family, left, right in zip(METADATA_PARTITIONS, cuts, cuts[1:]):
+                    events.append((rank, core, LANES[lane_idx], family, -1, left, right, None, None,
+                                   {'partition_of': 'AIV_METADATA', 'boundary': 'scalar-observed SIMT milestone'}))
         for event_type, family in enumerate(dynamic):
             count = int(raw[count_base + event_type])
             if not 0 <= count <= MAX_DYNAMIC_ITER:
@@ -215,7 +232,7 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
             duration = (end - start) / CYCLES_PER_US
             event = dict(ph='X', name=name, cat=category(family), pid=rank, tid=tid,
                          ts=(start + offset - origin) / CYCLES_PER_US)
-            if family in ENVELOPES:
+            if family in ENVELOPES or (protocol >= 10 and family == 'AIV_METADATA'):
                 # 包络与实际工作重叠，用同轨标记保留区间，避免查看器再堆一层泳道。
                 event.update(ph='i', s='t', args={'duration_us': duration})
             else:
@@ -238,6 +255,9 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
                        envelopes='Thread markers carry the full interval in args.duration_us',
                        clock='rank0-calibrated' if clock_alignment else 'rank-relative; not synchronized across ranks',
                        issue='Scalar command issue, not hardware completion',
+                       metadata_partition=('Three consecutive intervals sum to AIV_METADATA per core. '
+                                           'Boundaries include scalar observation latency; sending can overlap receiving.'
+                                           if protocol >= 10 else None),
                        poll='Scalar polling envelopes can include useful work; gaps are not proof of idle hardware',
                        dispatch_sync='payload drain and progress submission; GMM1 issue marks consumer observation',
                        tags=('Coarse request-issue spans; no completion waits or per-work tags' if protocol >= 9 else
@@ -256,7 +276,7 @@ def main():
     args = parser.parse_args()
     size = args.raw.stat().st_size
     if size not in (V4_BUFFER_SIZE * 8, TOTAL_BUFFER_SIZE * 8):
-        parser.error(f'expected a v4, v8 or v{TIMER_PROTOCOL_VERSION} timer buffer')
+        parser.error(f'expected a v4, v8, v9 or v{TIMER_PROTOCOL_VERSION} timer buffer')
     raw = array('q')
     with args.raw.open('rb') as stream:
         raw.fromfile(stream, size // 8)

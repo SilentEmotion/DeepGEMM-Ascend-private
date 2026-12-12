@@ -2479,14 +2479,17 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
 
     // Launch metadata before initializing the later reduction state.
     alignas(32) __ubuf__ int64_t ub_offsets[kNumRanks];
+    int64_t metadata_epoch = 0;
     if (subblock_idx == 0) {
+        if constexpr (kTimer)
+            metadata_epoch = static_cast<int64_t>(asc_get_system_cycle());
         timer.start(AIV_METADATA);
         copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(ub_offsets), reinterpret_cast<__gm__ uint8_t*>(sym_buffer.offsets), 1, sizeof(ub_offsets), sizeof(ub_offsets));
         notify<PIPE_MTE2, PIPE_V>(kOffsetsFull);
         wait<PIPE_MTE2, PIPE_V>(kOffsetsFull);
-        asc_vf_call<comm::build_metadata<kWorkspace, kLowLatency>>(
+        asc_vf_call<comm::build_metadata<kWorkspace, kLowLatency, kTimer>>(
             dim3(layout::kNumDispatchThreads, 1, 1), buffer, num_tokens, rank_idx,
-            core_idx, ub_offsets, cumulative_local_expert_recv_stats);
+            core_idx, ub_offsets, cumulative_local_expert_recv_stats, timer_data, metadata_epoch);
     }
 
     // Both AIVs own round-robin tokens and reduce as their producers finish
@@ -2505,6 +2508,26 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
 
     // AIV0: metadata and routed weights
     if (subblock_idx == 0) {
+        if constexpr (kTimer) {
+            // Observe SIMT progress using the same system clock as AIV_METADATA.
+            // No SIMT barrier or data-pipe drain is added; timestamps include observation latency.
+            const auto boundaries = timer_data + WORK_TAG_BASE + core_idx * WORK_TAGS_PER_CORE;
+            const auto flags = boundaries + METADATA_FLAGS_OFFSET;
+            for (uint32_t boundary = 0; boundary < METADATA_BOUNDARIES_PER_CORE; ++boundary) {
+                const uint32_t begin = boundary == 0 ? 0 : 1;
+                const uint32_t end = boundary == 0 ? 1 : 1 + METADATA_SEND_WARPS;
+                comm::wait_until([&]() __aicore__ {
+                    for (uint32_t flag = begin; flag < end; ++flag) {
+                        if (asc_load_dev(flags + flag) != metadata_epoch) {
+                            comm::backoff();
+                            return false;
+                        }
+                    }
+                    return true;
+                }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+                asc_store_dev(boundaries + boundary, static_cast<int64_t>(asc_get_system_cycle()));
+            }
+        }
         notify<PIPE_V, PIPE_S>(kMetadataDone);
         wait<PIPE_V, PIPE_S>(kMetadataDone);
         if constexpr (kConfig.pod_union_fixed_m) {

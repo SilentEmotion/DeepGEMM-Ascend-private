@@ -245,7 +245,7 @@ class TimerTests(unittest.TestCase):
         self.assertEqual((combine['tid'], combine['args']['pass_id'], combine['args']['completion']), (9, 2, 'CQ+MTE3'))
 
     def test_v9_work_spans_are_issue_without_completion_tags(self):
-        raw = Raw()
+        raw = Raw(protocol=9)
         for family in timer.WORK_FAMILIES:
             raw.event(2, family, 1600, 1800)
         # The native v9 writer leaves this reserved v8 region untouched.
@@ -260,6 +260,46 @@ class TimerTests(unittest.TestCase):
         self.assertEqual({e['name'] for e in issues}, {name+'_0' for name in timer.LEGACY_ISSUES})
         self.assertTrue(all(e['cat']=='issue' and e['dur']==.2 and 'completion' not in e.get('args', {}) for e in issues))
         self.assertTrue(all(not row['completion'] for row in rows))
+
+    def test_metadata_partitions_cover_total_and_export_as_three_intervals(self):
+        raw = Raw()
+        for core, cuts in ((0, (1100, 1400, 1900, 3500)),
+                           (7, (1200, 1500, 1500, 4000))):
+            lane_base = (3 * core + 1) * timer.COUNTERS_PER_CORE
+            slot = timer.FIXED_NAMES.index('AIV_METADATA') * 2
+            raw.data[lane_base + slot], raw.data[lane_base + slot + 1] = cuts[0], cuts[-1]
+            boundary_base = timer.WORK_TAG_BASE + core * timer.WORK_TAGS_PER_CORE
+            raw.data[boundary_base], raw.data[boundary_base + 1] = cuts[1:3]
+        decoded = timer.decode(raw)
+        for core in (0, 7):
+            events = {e[3]: e for e in decoded if e[1] == core and e[2] == 'AIV0'}
+            parts = [events[name] for name in timer.METADATA_PARTITIONS]
+            total = events['AIV_METADATA']
+            self.assertEqual(parts[0][5], total[5])
+            self.assertEqual(parts[-1][6], total[6])
+            self.assertEqual([e[6] for e in parts[:-1]], [e[5] for e in parts[1:]])
+            self.assertEqual(sum(e[6] - e[5] for e in parts), total[6] - total[5])
+        with TemporaryDirectory() as directory:
+            timer.export_trace(raw, directory)
+            trace = json.loads((Path(directory) / 'rank0000_timer.json').read_text())
+            with (Path(directory) / 'rank0000_timer.csv').open() as stream:
+                rows = list(csv.DictReader(stream))
+        self.assertEqual(len([r for r in rows if r['category'] == 'time_partition']), 6)
+        parts = [e for e in trace['traceEvents'] if e['name'] in timer.METADATA_PARTITIONS]
+        self.assertEqual(len(parts), 6)
+        self.assertTrue(all(e['ph'] == 'X' and e['args']['partition_of'] == 'AIV_METADATA' for e in parts))
+        totals = [e for e in trace['traceEvents'] if e['name'] == 'AIV_METADATA']
+        self.assertTrue(all(e['ph'] == 'i' for e in totals))
+
+    def test_metadata_partition_rejects_missing_or_out_of_order_boundaries(self):
+        for cuts in ((0, 0), (1900, 1800), (900, 1800), (1800, 4000)):
+            with self.subTest(cuts=cuts):
+                raw = Raw()
+                base = timer.COUNTERS_PER_CORE + timer.FIXED_NAMES.index('AIV_METADATA') * 2
+                raw.data[base], raw.data[base + 1] = 1100, 3500
+                raw.data[timer.WORK_TAG_BASE], raw.data[timer.WORK_TAG_BASE + 1] = cuts
+                with self.assertRaisesRegex(ValueError, 'metadata boundaries'):
+                    timer.decode(raw)
 
     def test_legacy_dispatch_keeps_issue_semantics(self):
         class Legacy(Raw):
