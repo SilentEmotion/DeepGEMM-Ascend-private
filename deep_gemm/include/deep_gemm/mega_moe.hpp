@@ -1453,8 +1453,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     constexpr uint32_t mte_extra_addr = mte_control_addr + 2 * layout::kDispatchHeaderBytes;
     constexpr uint32_t mte_row_bytes = kConfig.hidden + ub_pull_sf.size_per_stage();
     static_assert(mte_extra_addr <= UBSizeBytes);
-    constexpr uint32_t mte_extra_rows = min(layout::kDispatchChunkRows - kNumPullStages,
-                                           (UBSizeBytes - mte_extra_addr) / mte_row_bytes);
+    constexpr uint32_t mte_available_rows = (UBSizeBytes - mte_extra_addr) / mte_row_bytes;
+    constexpr uint32_t mte_extra_rows = mte_available_rows < layout::kDispatchChunkRows - kNumPullStages
+        ? mte_available_rows : layout::kDispatchChunkRows - kNumPullStages;
     constexpr uint32_t mte_rows_per_wave = kNumPullStages + mte_extra_rows;
     constexpr ub_ptr<uint64_t> ub_mte_control(1, layout::kDispatchHeaderBytes / sizeof(uint64_t), mte_control_addr);
     constexpr ub_ptr<float8_e4m3_t> ub_mte_token(1, kConfig.hidden, mte_extra_addr);
