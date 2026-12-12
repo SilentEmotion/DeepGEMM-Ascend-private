@@ -167,6 +167,10 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         uint64_t next_epoch = 0;
         const uint32_t expert_begin = core_idx * kConfig.num_experts / num_metadata_cores;
         const uint32_t expert_end = (core_idx + 1) * kConfig.num_experts / num_metadata_cores;
+        const uint32_t count_begin = kWorkspace.dispatch_urma_write
+            ? layout::dispatch_count_begin(expert_begin, kNumExpertsPerRank) : expert_begin;
+        const uint32_t count_end = kWorkspace.dispatch_urma_write
+            ? layout::dispatch_count_end(expert_end, kNumExpertsPerRank) : expert_end;
         const auto expert_token_topk_idx = kWorkspace.expert_token_topk_idx.get_ptr(buffer);
         // Metadata owns this UB scratch until the VF completes
         __ubuf__ uint32_t ub_expert_send_count[kConfig.num_experts];
@@ -175,12 +179,13 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
 #if DEEP_GEMM_PACKED_COMBINE
         // Each core already scans all routes. Count earlier experts during that
         // scan so the compact return layout needs no cross-core prefix barrier.
-        if (expert_begin != 0 and thread_idx == 0)
-            ub_expert_send_count[0] = 0;  // Outside this core's expert interval.
+        __ubuf__ uint32_t ub_return_prefix;
+        if (thread_idx == 0)
+            ub_return_prefix = 0;
         uint32_t earlier = 0;
 #endif
         // Zero this core's expert counters
-        for (uint32_t expert_idx = expert_begin + thread_idx; expert_idx < expert_end; expert_idx += layout::kNumDispatchThreads)
+        for (uint32_t expert_idx = count_begin + thread_idx; expert_idx < count_end; expert_idx += layout::kNumDispatchThreads)
             ub_expert_send_count[expert_idx] = 0;
         asc_syncthreads();
 
@@ -219,16 +224,17 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                     *kWorkspace.token_dst_metadata.get_ptr(buffer, token_topk_idx) =
                         expert_idx == ~uint32_t{0} ? ~uint32_t{0} : (expert_idx / kNumExpertsPerRank << 24) | 0x00ffffffu;
 #endif
-                if (expert_idx < expert_begin or expert_idx >= expert_end)
+                if (expert_idx < count_begin or expert_idx >= count_end)
                     continue;
                 const uint32_t slot_idx = asc_atomic_add(ub_expert_send_count + expert_idx, 1u);
-                expert_token_topk_idx[static_cast<uint64_t>(expert_idx) * kConfig.num_src_slots_per_expert + slot_idx] = token_topk_idx;
+                if (expert_idx >= expert_begin and expert_idx < expert_end)
+                    expert_token_topk_idx[static_cast<uint64_t>(expert_idx) * kConfig.num_src_slots_per_expert + slot_idx] = token_topk_idx;
             }
 #if DEEP_GEMM_PACKED_COMBINE
             if (expert_begin != 0) {
                 const uint32_t warp_earlier = asc_reduce_add(earlier);
                 if (thread_idx % kNumThreadsPerWarp == 0)
-                    asc_atomic_add(ub_expert_send_count, warp_earlier);
+                    asc_atomic_add(&ub_return_prefix, warp_earlier);
             }
 #endif
         }
@@ -244,15 +250,27 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             // Publish only this core's completed source routes; receiving counts are independent.
             if (thread_idx < kNumThreadsPerWarp) {
                 for (uint32_t expert = expert_begin + thread_idx; expert < expert_end; expert += kNumThreadsPerWarp) {
+                    uint32_t packet_prefix = 0;
+                    for (uint32_t previous = layout::dispatch_count_begin(expert, kNumExpertsPerRank); previous < expert; ++previous)
+                        packet_prefix += layout::dispatch_chunk_count(ub_expert_send_count[previous]);
+                    asc_stcg(kWorkspace.dispatch_source_packet_prefix.get_ptr(buffer, expert), packet_prefix);
                     asc_stcg(kWorkspace.dispatch_source_rows.get_ptr(buffer, expert), ub_expert_send_count[expert]);
                     asc_threadfence();
                     asc_stcg(kWorkspace.dispatch_source_epoch.get_ptr(buffer, expert), next_epoch);
                 }
             }
         }
+        // The owner interval fits one warp; each count lane also published its local prefix.
         const auto send_counts = [&]() __aicore__ __simt_callee__ {
             for (uint32_t expert_idx = expert_begin + thread_idx; expert_idx < expert_end; expert_idx += layout::kNumDispatchThreads) {
                 const auto remote_base = layout::SymBuffer::map(buffer, expert_idx / kNumExpertsPerRank, ub_offsets);
+                if constexpr (kWorkspace.dispatch_urma_write) {
+                    const uint32_t packet_prefix = asc_ldcg(kWorkspace.dispatch_source_packet_prefix.get_ptr(buffer, expert_idx));
+                    const uint64_t directory = meta_bank * kWorkspace.dispatch_storage.experts +
+                        uint64_t{rank_idx} * (kWorkspace.dispatch_storage.experts / kConfig.num_ranks) + expert_idx % kNumExpertsPerRank;
+                    asc_stcg(kWorkspace.dispatch_inbox_packet_prefix.get_ptr(remote_base, directory), packet_prefix);
+                    asc_threadfence();
+                }
                 asc_stcg(kWorkspace.expert_recv_count.get_ptr(remote_base,
                     meta_bank * layout::kNumMaxExperts + kConfig.get_expert_recv_idx(rank_idx, expert_idx % kNumExpertsPerRank)),
                     layout::kCountArrivalBit | ub_expert_send_count[expert_idx]);
@@ -275,7 +293,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             const auto token_topk_idx_ptr = expert_token_topk_idx + static_cast<uint64_t>(expert_idx) * kConfig.num_src_slots_per_expert;
 
 #if DEEP_GEMM_PACKED_COMBINE
-            uint32_t return_base = expert_begin == 0 ? 0 : ub_expert_send_count[0];
+            uint32_t return_base = ub_return_prefix;
             for (uint32_t e = expert_begin; e < expert_idx; ++e)
                 return_base += ub_expert_send_count[e];
 #endif

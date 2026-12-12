@@ -1632,9 +1632,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if constexpr (kWorkspace.dispatch_urma_write) {
                 inbox_input = jetty.has_peer(src_rank_idx);
                 if (inbox_input) {
-                    const uint64_t packet_idx = (static_cast<uint64_t>(src_rank_idx) *
-                        (kConfig.num_experts / kConfig.num_ranks) + pull.expert.local_expert_idx) *
-                        kWorkspace.dispatch_chunks_per_expert + src_slot_idx / layout::kDispatchChunkRows;
+                    const uint64_t directory = active_bank * kWorkspace.dispatch_storage.experts +
+                        uint64_t{src_rank_idx} * (kWorkspace.dispatch_storage.experts / kConfig.num_ranks) + pull.expert.local_expert_idx;
+                    const uint32_t packet_prefix = asc_load_dev(kWorkspace.dispatch_inbox_packet_prefix.get_ptr(buffer, directory));
+                    const uint32_t chunk = src_slot_idx / layout::kDispatchChunkRows;
+                    const uint64_t packet_idx = uint64_t{src_rank_idx} * kWorkspace.dispatch_packets_per_source + packet_prefix + chunk;
                     inbox_packet = kWorkspace.dispatch_inbox.get_ptr(buffer, packet_idx * kWorkspace.dispatch_packet_bytes);
                     // Poll the packet itself. The final SO WRITE releases its
                     // activation and scale payload; no separate ready array.
@@ -1643,9 +1645,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     if (asc_load_dev(commit) != current_epoch)
                         return;
                     asc_sync_data_barrier(DSB_DDR);
-                    const uint32_t source_begin = src_rank_idx == 0 ? 0 : pull.src_m_end[src_rank_idx - 1];
-                    inbox_rows = min(layout::kDispatchChunkRows, pull.src_m_end[src_rank_idx] - source_begin -
-                        src_slot_idx / layout::kDispatchChunkRows * layout::kDispatchChunkRows);
+                    const uint64_t descriptor = asc_load_dev(reinterpret_cast<__gm__ uint64_t*>(inbox_packet));
+                    inbox_rows = layout::dispatch_descriptor_rows(descriptor);
+                    assert(static_cast<uint16_t>(descriptor) == rank_idx * (kConfig.num_experts / kConfig.num_ranks) + pull.expert.local_expert_idx);
+                    assert(static_cast<uint32_t>(descriptor >> 32) == chunk and inbox_rows > 0 and inbox_rows <= layout::kDispatchChunkRows);
+                    assert(src_slot_idx % layout::kDispatchChunkRows < inbox_rows);
                 }
             }
 #endif
@@ -1733,8 +1737,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if constexpr (kWorkspace.dispatch_urma_write) {
                 if (inbox_input) {
                     const uint32_t row = src_slot_idx % layout::kDispatchChunkRows;
-                    token_input = reinterpret_cast<__gm__ float8_e4m3_t*>(inbox_packet) + uint64_t{row} * kConfig.hidden;
-                    scale_input = reinterpret_cast<__gm__ int16_t*>(inbox_packet + uint64_t{inbox_rows} * kConfig.hidden) +
+                    token_input = reinterpret_cast<__gm__ float8_e4m3_t*>(inbox_packet + layout::kDispatchHeaderBytes) + uint64_t{row} * kConfig.hidden;
+                    scale_input = reinterpret_cast<__gm__ int16_t*>(inbox_packet + layout::kDispatchHeaderBytes + uint64_t{inbox_rows} * kConfig.hidden) +
                         uint64_t{row} * kConfig.num_input_sf_pairs;
                 }
             }
@@ -1880,8 +1884,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 const uint32_t count = min(layout::kDispatchChunkRows, total - dispatch_row);
                 const uint32_t chunk = dispatch_row / layout::kDispatchChunkRows;
                 const bool mte_prefix = layout::dispatch_mte_prefix(dispatch_expert % experts_per_rank, chunk);
-                const uint64_t remote_packet = (uint64_t{rank_idx} * experts_per_rank + dispatch_expert % experts_per_rank) *
-                    kWorkspace.dispatch_chunks_per_expert + chunk;
+                const uint32_t packet_prefix = asc_load_dev(kWorkspace.dispatch_source_packet_prefix.get_ptr(buffer, dispatch_expert));
+                const uint64_t remote_packet = uint64_t{rank_idx} * kWorkspace.dispatch_packets_per_source + packet_prefix + chunk;
                 uint32_t dispatch_pack_trace = 0;
                 if constexpr (kTimer) {
                     timer.finish_send(AIV_DISPATCH_PEER_WAIT, dispatch_peer_trace, dispatch_expert,
@@ -1890,13 +1894,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     dispatch_pack_trace = timer.begin_send(AIV_DISPATCH_PACK);
                 }
 
-                const uint64_t packet_idx = uint64_t{dispatch_expert} * kWorkspace.dispatch_chunks_per_expert +
-                    dispatch_row / layout::kDispatchChunkRows;
+                const uint64_t packet_idx = uint64_t{peer} * kWorkspace.dispatch_packets_per_source + packet_prefix + chunk;
+                const auto local_packet = kWorkspace.dispatch_send.get_ptr(buffer, packet_idx * kWorkspace.dispatch_packet_bytes);
                 const auto packet = mte_prefix
                     ? kWorkspace.dispatch_inbox.get_ptr(peer_base, remote_packet * kWorkspace.dispatch_packet_bytes)
-                    : kWorkspace.dispatch_send.get_ptr(buffer, packet_idx * kWorkspace.dispatch_packet_bytes);
-                const auto x = reinterpret_cast<__gm__ float8_e4m3_t*>(packet);
-                const auto sf = reinterpret_cast<__gm__ int16_t*>(packet + uint64_t{count} * kConfig.hidden);
+                    : local_packet;
+                const auto x = reinterpret_cast<__gm__ float8_e4m3_t*>(packet + layout::kDispatchHeaderBytes);
+                const auto sf = reinterpret_cast<__gm__ int16_t*>(packet + layout::kDispatchHeaderBytes + uint64_t{count} * kConfig.hidden);
                 const auto routes = kWorkspace.expert_token_topk_idx.get_ptr(buffer,
                     uint64_t{dispatch_expert} * kConfig.num_src_slots_per_expert + dispatch_row);
 
@@ -1917,6 +1921,18 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                                   1, kConfig.num_input_sf_pairs, kConfig.num_input_sf_pairs * sizeof(int16_t), kWriteThroughShare);
                     notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, 0);
                     wait<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, 0);
+                }
+                // Descriptor is part of the payload, never part of its release WRITE.
+                asc_store_dev(reinterpret_cast<__gm__ uint64_t*>(local_packet),
+                              layout::dispatch_descriptor(dispatch_expert, chunk, count));
+                asc_sync_data_barrier(DSB_DDR);
+                if (mte_prefix) {
+                    copy_gm_to_ub(ub_pull_token[0].template ptr<uint8_t>(), local_packet, 1, layout::kDispatchHeaderBytes, layout::kDispatchHeaderBytes);
+                    notify<PIPE_MTE2, PIPE_MTE3>(kPullFull, 0);
+                    wait<PIPE_MTE2, PIPE_MTE3>(kPullFull, 0);
+                    copy_ub_to_gm(packet, ub_pull_token[0].template ptr<uint8_t>(),
+                                  1, layout::kDispatchHeaderBytes, layout::kDispatchHeaderBytes, kWriteThroughShare);
+                    wait_for_stores();
                 }
                 notify<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
                 wait_for_stores();
@@ -1958,7 +1974,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 // Leave the older Combine prefix on the same SQ; the packet tail checkpoints it.
                 submit_urma(false);
                 jetty.begin_stage(jetty_state->head);
-                const uint64_t payload_bytes = uint64_t{count} * (kConfig.hidden + kConfig.num_input_sf_pairs * sizeof(int16_t));
+                const uint64_t payload_bytes = layout::kDispatchHeaderBytes + uint64_t{count} * (kConfig.hidden + kConfig.num_input_sf_pairs * sizeof(int16_t));
                 jetty_state->head = jetty.write_at(jetty_state->head, peer,
                     kWorkspace.dispatch_inbox.offset + remote_packet * kWorkspace.dispatch_packet_bytes,
                     packet, payload_bytes);

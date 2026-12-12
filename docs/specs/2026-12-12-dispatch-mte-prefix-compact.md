@@ -19,3 +19,13 @@
 7. 依据原始 kernel/task 记录核对每 rank 30 次并统计后25次，分别报告 task duration、wait、metadata 和诊断 trace。比较首批 payload、完整 kDispatched、首个 routed GMM1 及完整 kernel；不以 WRITE 提交时间代替到达或端到端时延，不要求新版必然更快。
 
 本次测试脚本和证据由跨区 session 脚本保存；源码只从固定 Git 提交部署。硬件未运行前不把 CPU 检查称为性能或设备正确性验证。
+
+## 第二步的具体布局
+
+注册 root 保留原来的 packet 数量，每个 source 分区跨度为 `(root.experts / ranks) * ceil(root.capacity / 16)` 个 packet。分区内按目标 local expert 顺序，对实际 `ceil(rows / 16)` 求局部 prefix；零行 expert 不占 packet，尾部不足16行仍占一个对齐 packet。发送暂存区按 destination 使用相同跨度。减少的是有效 packet 之间的空洞，不声称减少注册容量。
+
+新增的本地 prefix 表和接收 offset 双 bank 都放在 `DispatchStorage.base` 之后，大小及 bank/source stride 使用 root 的 expert 数。active view 缩小 batch、expert 数或 hidden 后，这些表、packet stride 和 inbox 起点保持不变。接收目录先于原有 count 发布；本地 prefix 和 source 行数先于原有 source epoch 发布。
+
+packet 前32B中的首个64位描述字依次保存 expert（16位）、有效行数（16位）和 chunk（32位），后面是 activation、scale，末尾独立32B保留原有 epoch tail。URMA 的 payload WRITE 包含描述头和数据，后续 SO WRITE 只发布 epoch；MTE 的描述头与数据都完成后，再执行独立 tail 传输。接收端取得当前 epoch 后，从描述头读取有效行数计算 scale 起点，并核对 expert/chunk 身份。
+
+metadata core 将计数范围扩展到其负责 expert 所涉及的完整 destination 区间，但仅 owner 写路由 slot。PACKED_COMBINE 的 earlier-route scratch 单独保存，避免与扩展范围的 expert 0 计数冲突。现有 per-expert counts 和 source prefix 仍决定接收重排顺序及 GMM1 任务；packet 的数据解释不再借助全局 count 推导有效行数。

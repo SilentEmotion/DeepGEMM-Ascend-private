@@ -34,6 +34,24 @@ __aicore__ constexpr bool dispatch_mte_prefix(uint32_t local_expert, uint32_t ch
     return local_expert < 2 and chunk == 0;
 }
 
+// A compact source region contains whole aligned packets, including partial tails.
+constexpr uint32_t kDispatchHeaderBytes = 32;
+__aicore__ constexpr uint32_t dispatch_chunk_count(uint32_t rows) {
+    return (rows + kDispatchChunkRows - 1) / kDispatchChunkRows;
+}
+__aicore__ constexpr uint32_t dispatch_count_begin(uint32_t expert, uint32_t local_experts) {
+    return expert / local_experts * local_experts;
+}
+__aicore__ constexpr uint32_t dispatch_count_end(uint32_t end, uint32_t local_experts) {
+    return (end + local_experts - 1) / local_experts * local_experts;
+}
+__aicore__ constexpr uint64_t dispatch_descriptor(uint32_t expert, uint32_t chunk, uint32_t rows) {
+    return uint64_t{expert} | (uint64_t{rows} << 16) | (uint64_t{chunk} << 32);
+}
+__aicore__ constexpr uint32_t dispatch_descriptor_rows(uint64_t descriptor) {
+    return (descriptor >> 16) & 0xffffu;
+}
+
 // Packed count: arrivals [31:24], value [23:0]
 constexpr uint32_t kCountArrivalBit = 1u << 24;
 constexpr uint32_t kCountValueMask = kCountArrivalBit - 1;
@@ -385,10 +403,11 @@ public:
     // Keep Dispatch packet addresses fixed across views of the registered root.
     DispatchStorage dispatch_storage;
     uint64_t dispatch_next_offset = dispatch_urma_write ? dispatch_storage.base : next_offset;
-    const uint32_t dispatch_chunks_per_expert = ceil_div(dispatch_storage.capacity, kDispatchChunkRows);
-    // X starts at byte 0; scales follow actual_rows * hidden. The final
+    const uint32_t dispatch_chunks_per_expert = dispatch_chunk_count(dispatch_storage.capacity);
+    const uint64_t dispatch_packets_per_source = uint64_t{dispatch_storage.experts / config.num_ranks} * dispatch_chunks_per_expert;
+    // A 32B descriptor precedes X; scales follow actual_rows * hidden. The final
     // aligned 32B is an in-packet commit tail, published by an SO WRITE.
-    const uint64_t dispatch_packet_bytes = aligned(uint64_t{32} + kDispatchChunkRows *
+    const uint64_t dispatch_packet_bytes = aligned(uint64_t{kDispatchHeaderBytes + 32} + kDispatchChunkRows *
         (dispatch_storage.hidden + static_cast<uint64_t>(dispatch_storage.hidden / MX_SF_DIVISOR) * sizeof(int16_t)), uint64_t{32});
     const uint64_t dispatch_commit_offset = dispatch_packet_bytes - 32;
     const uint64_t dispatch_packet_count = dispatch_urma_write
@@ -397,6 +416,11 @@ public:
         dispatch_next_offset, dispatch_urma_write ? dispatch_storage.experts : 0u, dispatch_urma_write ? kL2SectorBytes : 1};
     Buffer<uint32_t> dispatch_source_rows{
         dispatch_next_offset, dispatch_urma_write ? dispatch_storage.experts : 0u, dispatch_urma_write ? kL2SectorBytes : 1};
+    Buffer<uint32_t> dispatch_source_packet_prefix{
+        dispatch_next_offset, dispatch_urma_write ? dispatch_storage.experts : 0u, dispatch_urma_write ? kL2SectorBytes : 1};
+    // One immutable directory bank per live metadata epoch. Root-sized across views.
+    Buffer<uint32_t> dispatch_inbox_packet_prefix{
+        dispatch_next_offset, dispatch_urma_write ? 2u * dispatch_storage.experts : 0u, dispatch_urma_write ? kL2SectorBytes : 1};
     Buffer<uint8_t> dispatch_send{
         dispatch_next_offset, dispatch_packet_count * dispatch_packet_bytes, dispatch_urma_write ? kNumBufferAlignmentBytes : 1};
     Buffer<uint8_t> dispatch_inbox{
