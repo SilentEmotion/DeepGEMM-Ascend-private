@@ -46,7 +46,9 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
                          num_expected_m_blocks <= mega_moe::layout::kNumCompletionMBlocks;
     }
     const bool interleave_nz = is_low_latency and args.num_tokens <= 32;
+    // Include the logical geometry in generated source/cache identity.
     const auto code = std::format(R"(
+// MegaMoE geometry: M{} N{} K{}
 #define DEEP_GEMM_COMBINE_URMA {}
 #define DEEP_GEMM_PACKED_COMBINE {}
 #include <deep_gemm/mega_moe.hpp>
@@ -56,6 +58,7 @@ static void __instantiate() {{
 }}
 
 )",
+        mega_moe::layout::BLOCK_M, mega_moe::layout::BLOCK_N, mega_moe::layout::BLOCK_K,
         args.urma_channels != nullptr ? 1 : 0,
         args.urma_channels && mega_moe::layout::return_batch_width(args.num_tokens) > 1 ? 1 : 0,
         config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,

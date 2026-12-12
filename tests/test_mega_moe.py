@@ -400,7 +400,7 @@ def test(local_rank, args):
             num_shared_experts=shared, union_sync=union_sync,
             union_port_ids=rank_hosts if union_sync else None)
         if any(policies[config].combine_urma for config in layout_configs):
-            base.prepare_combine_urma(rank_hosts)
+            base.prepare_combine_urma(None if num_ranks == 8 and args.num_processes == 8 else rank_hosts)
         bases[union_sync] = base
     timer = allocate_timer(next(iter(bases.values())).buffer.device) if args.profile_timer or args.timer_dir is not None else None
     clock_align = ClockAlign(group, args.clock_align_lead_us) if args.clock_align else None

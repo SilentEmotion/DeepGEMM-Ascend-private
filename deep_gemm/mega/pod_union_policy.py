@@ -1,4 +1,3 @@
-import os
 from typing import Literal, NamedTuple
 
 
@@ -15,13 +14,7 @@ def select_pod_union_flash_policy(num_tokens: int, *, ep: int, local_ranks: int,
                                   hidden: int, intermediate_hidden: int, experts: int,
                                   topk: int, shared: int, low_latency: bool | None,
                                   force_mte: bool = False) -> PodUnionFlashPolicy:
-    if (force_mte or low_latency is False or
-            (ep, local_ranks, hidden, intermediate_hidden, experts, topk, shared)
-            != (64, 8, 5120, 2304, 384, 6, 1)):
+    # The M128/N512 build has one production path for every supported LL batch.
+    if force_mte or low_latency is False or num_tokens > 4096 or ep not in (8, 16, 32, 64):
         return PodUnionFlashPolicy(False, None)
-    urma_min = int(os.environ.get('DEEP_GEMM_POD_UNION_URMA_MIN_TOKENS', '32'))
-    if num_tokens == 512 or (num_tokens in (32, 64, 128, 256) and num_tokens >= urma_min):
-        return PodUnionFlashPolicy(True, None)
-    if num_tokens == 1024:
-        return PodUnionFlashPolicy(True, 'v5')
-    return PodUnionFlashPolicy(False, None)
+    return PodUnionFlashPolicy(True, None)

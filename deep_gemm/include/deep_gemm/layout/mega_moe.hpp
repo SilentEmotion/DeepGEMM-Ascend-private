@@ -9,7 +9,7 @@
 namespace deep_gemm::mega_moe::layout {
 
 // Logical blocks keep the GM stride and task count independent of the MAD shape
-constexpr uint32_t BLOCK_M = 256, BLOCK_N = 256;
+constexpr uint32_t BLOCK_M = 128, BLOCK_N = 512, BLOCK_K = 256;
 constexpr uint32_t kNumCompletionMBlocks = 16;
 constexpr uint32_t kNumProgressShards = 4;
 constexpr uint8_t kMetadataPrefixesReady = 1, kMetadataComplete = 2;
@@ -34,7 +34,8 @@ constexpr uint32_t kDispatchChunkRows = 16;
 constexpr uint32_t kCountArrivalBit = 1u << 24;
 constexpr uint32_t kCountValueMask = kCountArrivalBit - 1;
 // Fast-metadata slots assume unique experts per token and num_tokens <= kNumFastSrcSlotsPerExpert
-constexpr uint32_t kRecordArrivalBit = 1u << 31, kNumFastSrcSlotsPerExpert = kNumCompletionMBlocks * BLOCK_M;
+// Token capacity is independent of the logical M block and completion window.
+constexpr uint32_t kRecordArrivalBit = 1u << 31, kNumFastSrcSlotsPerExpert = 4096;
 constexpr uint64_t kFastSrcMetadataBankElems = static_cast<uint64_t>(kNumMaxExperts) * kNumFastSrcSlotsPerExpert;
 // Unwritten routed combine slots hold BF16 -NaN (0xFFFF), never produced by valid GEMM outputs
 constexpr uint16_t kCombineSentinelBF16 = 0xffffu;

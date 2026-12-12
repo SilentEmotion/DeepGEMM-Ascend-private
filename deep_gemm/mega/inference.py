@@ -20,10 +20,7 @@ class SymmBuffer:
     Registered allocations stay in the pool until process exit; destroy() does not free HBM.
     Allocation order and buffer/handle owner lifetimes must match across ranks.
     Use base to share one allocation across sequential configurations.
-    Opt in to POD Union 4x4 with the physical Union port ID of each process-group rank.
-    Use union_sync='v2' for an AIV1 drain, 'v3' for a rank-local barrier (default), 'v4' for fixed M-blocks,
-    or 'v5' for bounded Combine lag with fixed M-blocks.
-    All ranks must use the same mapping and mode. Views inherit both from their base.
+    This M128/N512 build uses V0; leave union_sync and union_port_ids unset.
     Data views borrow memory: keep a SymmBuffer owner alive until all accesses complete.
     dispatch_urma_write=True adds cross-host Dispatch WRITEs on the prepared Combine
     queues; use low_latency=True, combine_urma=True and no POD Union mapping.
@@ -148,7 +145,7 @@ def _transform_weight_nz(t: torch.Tensor) -> torch.Tensor:
 
 
 def _interleave_weights(t: torch.Tensor) -> torch.Tensor:
-    # Gate/up pairs occupy one BLOCK_N block in both weight data and scale factors
+    # N512 packs gate256/up256 together in both data and scale factors.
     assert t.dim() in (2, 3)
     dtype = t.dtype
     if dtype == torch.float8_e4m3fn:

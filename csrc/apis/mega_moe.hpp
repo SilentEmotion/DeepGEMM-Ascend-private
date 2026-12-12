@@ -32,12 +32,7 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
                                        uint32_t pod_union_sync, bool dispatch_urma_write = false) {
     DJ_HOST_ASSERT(num_ranks > 0 and num_ranks < 256);
     const auto union_sync = static_cast<layout::PodUnionSync>(pod_union_sync);
-    DJ_HOST_ASSERT(union_sync == layout::PodUnionSync::kOff or union_sync == layout::PodUnionSync::kV2 or
-                   union_sync == layout::PodUnionSync::kV3 or union_sync == layout::PodUnionSync::kV4 or
-                   union_sync == layout::PodUnionSync::kV5,
-                   "Invalid POD Union sync mode {}", pod_union_sync);
-    DJ_HOST_ASSERT(union_sync == layout::PodUnionSync::kOff or layout::supports_pod_union(num_ranks),
-                   "POD Union phases require EP32 or EP64");
+    DJ_HOST_ASSERT(union_sync == layout::PodUnionSync::kOff, "M128/N512 currently supports V0 only");
     DJ_HOST_ASSERT(num_experts > 0 and num_experts % num_ranks == 0);
     DJ_HOST_ASSERT(num_experts <= layout::kNumMaxExperts and num_experts / num_ranks <= layout::kNumMaxLocalExperts);
     DJ_HOST_ASSERT(num_max_tokens_per_rank > 0);
@@ -45,7 +40,7 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
     DJ_HOST_ASSERT(num_shared_experts <= 2);
     DJ_HOST_ASSERT(hidden > 0 and hidden % (layout::BLOCK_N * kNumLocalityDomains) == 0);
     DJ_HOST_ASSERT(intermediate_hidden >= 512 and
-                   intermediate_hidden % layout::BLOCK_N == 0);
+                   intermediate_hidden % (layout::BLOCK_N / 2) == 0);
     DJ_HOST_ASSERT(static_cast<uint64_t>(num_ranks) * num_max_tokens_per_rank * num_topk <
                    layout::kCountArrivalBit);
     return layout::Workspace{{num_ranks, num_experts, num_shared_experts, num_max_tokens_per_rank,
