@@ -45,12 +45,11 @@ public:
             asc_store_dev(data_ + N_TIMING_COUNT_END + lane_ * TAGS_PER_CORE + family * MAX_TAGGED_ITER + index,
                           (static_cast<int64_t>(routed_tile) + 1) * 2);
     }
-    // One record per nonempty visit. A mixed M-block may be visited twice.
-    __aicore__ void complete(DynamicTimingType type, int64_t start, uint32_t block, uint32_t rows,
-                             uint32_t n = 0, uint32_t pass = 0, uint32_t pairs = 0, bool urma = false) {
-        const int64_t end = static_cast<int64_t>(asc_get_system_cycle());
-        if (data_ == nullptr or lane_ >= N_CORE_COUNT or lane_ % 3 != 2 or rows == 0)
+    // Record an issue interval without draining a pipe or waiting for a CQE.
+    __aicore__ void record_issue(DynamicTimingType type, int64_t start) {
+        if (data_ == nullptr or lane_ >= N_CORE_COUNT)
             return;
+        const int64_t end = static_cast<int64_t>(asc_get_system_cycle());
         const uint32_t index = counts_[type]++;
         if (index >= MAX_DYNAMIC_ITER)
             return;
@@ -58,12 +57,6 @@ public:
         auto pair = data_ + lane_ * COUNTERS_PER_CORE + 2 * slot;
         asc_store_dev(pair, start);
         asc_store_dev(pair + 1, end);
-        // Keep field widths and family order in sync with timer.py.
-        const uint32_t family = type == AIV_DISPATCH_BLOCK ? 0 : type == AIV_SWIGLU_TILE ? 1 :
-                                type == AIV_SHARED_SWIGLU_TILE ? 2 : 3;
-        const int64_t tag = block | (int64_t{n} << 24) | (int64_t{rows} << 40) |
-                            (int64_t{pass} << 50) | (int64_t{pairs} << 52) | (int64_t{urma} << 56);
-        asc_store_dev(data_ + WORK_TAG_BASE + (lane_ / 3) * WORK_TAGS_PER_CORE + family * MAX_DYNAMIC_ITER + index, tag);
     }
     __aicore__ void flush() {
         if (data_ == nullptr or lane_ >= N_CORE_COUNT)

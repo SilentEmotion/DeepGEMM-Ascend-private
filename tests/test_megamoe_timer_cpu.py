@@ -17,14 +17,14 @@ spec.loader.exec_module(timer)
 class Raw:
     """Sparse stand-in for the full device tensor."""
 
-    def __init__(self):
+    def __init__(self, protocol=timer.TIMER_PROTOCOL_VERSION):
         self.data = {}
         for lane in range(timer.N_CORE_COUNT):
             base = lane * timer.COUNTERS_PER_CORE
             self.data.update({
                 base: 1000,
                 base + 1: 6000,
-                base + timer.VERSION_OFFSET: timer.TIMER_PROTOCOL_VERSION,
+                base + timer.VERSION_OFFSET: protocol,
             })
 
     def __len__(self):
@@ -200,8 +200,8 @@ class TimerTests(unittest.TestCase):
                     counts.update(expert for row in rows for expert in row)
                 self.assertEqual(counts, Counter({expert: bs for expert in range(48)}))
 
-    def test_export_preserves_lanes_ranges_and_event_kinds(self):
-        raw = Raw()
+    def test_export_preserves_v8_lanes_ranges_and_event_kinds(self):
+        raw = Raw(protocol=8)
         raw.event(0, 'AIC_SHARED_GMM1_ISSUE', 1500, 2000)
         raw.event(0, 'AIC_GMM1_WAIT', 1100, 1200)
         raw.event(3, 'AIC_GMM2_WAIT', 1200, 1500)
@@ -243,6 +243,23 @@ class TimerTests(unittest.TestCase):
         self.assertEqual(by_name['AIV_SHARED_SWIGLU_TILE_0']['tid'], 3)
         combine = by_name['AIV_COMBINE_BLOCK_0']
         self.assertEqual((combine['tid'], combine['args']['pass_id'], combine['args']['completion']), (9, 2, 'CQ+MTE3'))
+
+    def test_v9_work_spans_are_issue_without_completion_tags(self):
+        raw = Raw()
+        for family in timer.WORK_FAMILIES:
+            raw.event(2, family, 1600, 1800)
+        # The native v9 writer leaves this reserved v8 region untouched.
+        raw.data = {key: value for key, value in raw.data.items() if key < timer.WORK_TAG_BASE}
+        with TemporaryDirectory() as directory:
+            timer.export_trace(raw, directory)
+            trace = json.loads((Path(directory)/'rank0000_timer.json').read_text())
+            with (Path(directory)/'rank0000_timer.csv').open() as stream:
+                rows = list(csv.DictReader(stream))
+        self.assertEqual(trace['metadata']['timer_protocol'], 9)
+        issues = [e for e in trace['traceEvents'] if e['ph']=='X' and e['name'].endswith('_ISSUE_0')]
+        self.assertEqual({e['name'] for e in issues}, {name+'_0' for name in timer.LEGACY_ISSUES})
+        self.assertTrue(all(e['cat']=='issue' and e['dur']==.2 and 'completion' not in e.get('args', {}) for e in issues))
+        self.assertTrue(all(not row['completion'] for row in rows))
 
     def test_legacy_dispatch_keeps_issue_semantics(self):
         class Legacy(Raw):

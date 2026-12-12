@@ -40,19 +40,16 @@ int main() {
     assert(data[VERSION_OFFSET] == TIMER_PROTOCOL_VERSION);
 
     PipelineTimer<true> sender(data.data(), 2);
-    sender.complete(AIV_DISPATCH_BLOCK, cycle, 3, 0);
-    sender.complete(AIV_DISPATCH_BLOCK, cycle, 3, 8, 0, 1, 2);
-    sender.complete(AIV_SWIGLU_TILE, cycle, 5, 256, 17);
-    sender.complete(AIV_COMBINE_BLOCK, cycle, 3, 4, 0, 1, 0, true);
-    sender.complete(AIV_COMBINE_BLOCK, cycle, 3, 4, 0, 2, 0, false);
+    sender.record_issue(AIV_DISPATCH_BLOCK, cycle);
+    sender.record_issue(AIV_SWIGLU_TILE, cycle);
+    sender.record_issue(AIV_COMBINE_BLOCK, cycle);
+    sender.record_issue(AIV_COMBINE_BLOCK, cycle);
     sender.flush();
     const auto counts = N_TIMING_COUNTER + 2 * DYNAMIC_ITER_PER_CORE;
     assert(data[counts + AIV_DISPATCH_BLOCK] == 1 && data[counts + AIV_COMBINE_BLOCK] == 2);
-    assert(data[WORK_TAG_BASE] == (3LL | (8LL << 40) | (1LL << 50) | (2LL << 52)));
-    assert(data[WORK_TAG_BASE + MAX_DYNAMIC_ITER] == (5LL | (17LL << 24) | (256LL << 40)));
-    const auto combine = WORK_TAG_BASE + 3 * MAX_DYNAMIC_ITER;
-    assert(data[combine] == (3LL | (4LL << 40) | (1LL << 50) | (1LL << 56)));
-    assert(data[combine + 1] == (3LL | (4LL << 40) | (2LL << 50)));
+    const auto dispatch = 2 * COUNTERS_PER_CORE + 2 * (FIXED_TIMING_COUNT + AIV_DISPATCH_BLOCK * MAX_DYNAMIC_ITER);
+    assert(data[dispatch] < data[dispatch + 1]);
+    assert(data[WORK_TAG_BASE] == 0);  // v9 has no per-work completion tags.
 
     PipelineTimer<true> second(data.data(), 0);
     for (int i = 0; i <= MAX_DYNAMIC_ITER; ++i)
