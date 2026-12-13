@@ -256,7 +256,21 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                     asc_threadfence();
                     asc_stcg(kWorkspace.dispatch_source_epoch.get_ptr(buffer, expert), next_epoch);
                 }
+                asc_threadfence();
             }
+            // All local slots and source epochs are published before AIV1 enumerates packets.
+            // Only local handshakes are used; no source waits for remote metadata here.
+            asc_syncthreads();
+            if (thread_idx == 0)
+                asc_stcg(kWorkspace.dispatch_routes_ready.get_ptr(buffer, core_idx), next_epoch);
+            if (thread_idx < kNumThreadsPerWarp) {
+                const auto released = reinterpret_cast<__gm__ volatile uint64_t*>(
+                    kWorkspace.dispatch_fast_release.get_ptr(buffer, thread_idx));
+                DG_SIMT_WAIT_UNTIL(*released == next_epoch,
+                    __asc_simt_vf::printf("MegaMoE fast-start local release timeout: rank=%u core=%u owner=%u epoch=%llu\n",
+                                          rank_idx, core_idx, thread_idx, next_epoch));
+            }
+            asc_syncthreads();
         }
         const auto send_counts = [&]() __aicore__ __simt_callee__ {
             for (uint32_t expert_idx = expert_begin + thread_idx; expert_idx < expert_end; expert_idx += layout::kNumDispatchThreads) {

@@ -1,9 +1,9 @@
 #pragma once
 
 namespace AscendTimer {
-// v10: partition metadata at scalar-observed SIMT milestones; retain v9 issue spans.
+// v11: add fast-start observations; retain v10 metadata partitions and v9 issue spans.
 // Reuse reserved v8 work tags without changing the buffer layout.
-constexpr int TIMER_PROTOCOL_VERSION = 10;
+constexpr int TIMER_PROTOCOL_VERSION = 11;
 enum FixedTiming {
     KERNEL_TIMING_IDX,
     AIV_METADATA,
@@ -53,6 +53,16 @@ constexpr int METADATA_SEND_WARPS = 16;
 constexpr int METADATA_BOUNDARIES_PER_CORE = 2;
 constexpr int METADATA_FLAGS_OFFSET = METADATA_BOUNDARIES_PER_CORE;
 static_assert(METADATA_FLAGS_OFFSET + 1 + METADATA_SEND_WARPS <= WORK_TAGS_PER_CORE);
+enum FastStartTiming {
+    FAST_ROUTES_READY,
+    FAST_METADATA_RELEASE,
+    FAST_FIRST_ISSUE_BEGIN,
+    FAST_FIRST_ISSUE_END,
+};
+constexpr int FAST_START_OFFSET = 32;
+constexpr int FAST_START_COUNTS_OFFSET = 4;
+static_assert(FAST_START_OFFSET >= METADATA_FLAGS_OFFSET + 1 + METADATA_SEND_WARPS);
+static_assert(FAST_START_OFFSET + FAST_START_COUNTS_OFFSET + 3 <= WORK_TAGS_PER_CORE);
 constexpr int TOTAL_BUFFER_SIZE = WORK_TAG_BASE + (N_CORE_COUNT / 3) * WORK_TAGS_PER_CORE;
 constexpr int VERSION_OFFSET = COUNTERS_PER_CORE - 1;
 static_assert(VERSION_OFFSET >= (FIXED_TIMING_COUNT + DYNAMIC_TYPE_COUNT_ENUM * MAX_DYNAMIC_ITER) * 2);

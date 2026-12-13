@@ -1,6 +1,6 @@
 # MegaMoE 算子前时钟对齐
 
-MegaMoE 支持算子前设备时钟校准和定时放行，EP64 默认开启。当前 timer v10 增加 metadata 三段计时，并保留 v9 的请求提交计时方式。
+MegaMoE 支持算子前设备时钟校准和定时放行，EP64 默认开启。当前 timer v11 保留 metadata 三段计时及请求提交计时，并增加快启动的本核观察记录。
 
 ```bash
 bash scripts/pull_and_run_megamoe_ep64.sh --timer 1
@@ -32,7 +32,21 @@ CSV保留本地cycle，JSON根据校准偏移映射到共同rank0 tick参考系�
 
 SIMT 只发布完成标志，scalar 沿用 `asc_get_system_cycle()` 记录边界，不直接混用 SIMT `clock64()`。timer-on 增加标志写入和 scalar 轮询，边界包含观察延迟；不新增 SIMT barrier、fence 或通信排空。该计时适合分析阶段分布，性能对比仍使用 timer-off 测量。
 
-v10 复用 v9 未使用的 work-tag 空间，缓冲大小和原偏移保持不变。解码器继续支持 v4、v8、v9 数据；采集三段事件时需使用更新后的 kernel 头文件和 Python 解码器。
+v10 复用 v9 未使用的 work-tag 空间，缓冲大小和原偏移保持不变。解码器继续支持 v4、v8、v9、v10 数据；采集新事件时需使用更新后的 kernel 头文件和 Python 解码器。
+
+## 快启动观察记录
+
+v11 在每个物理核的保留区增加 AIV1 本核记录，仍不改变 timer buffer 大小：
+
+| 标签 | 含义 |
+| --- | --- |
+| `AIV_FAST_ROUTES_READY` | AIV1 首次观察到本地发送列表就绪 |
+| `AIV_FAST_METADATA_RELEASE` | 该 AIV1 发出自己的 metadata 释放通知，不代表其他 owner 已释放或本 rank 已实际开始交换 |
+| `AIV_FAST_FIRST_PACKET_ISSUE` | 该 owner 首个快启动 packet 的打包及请求提交区间，不等待远端完成 |
+
+前两个事件在 Dispatch 时间轨显示为瞬时标记，第三个为 issue 区间。`fast_packets`、`fast_rows`、`fast_payload_bytes` 是本轮该 owner 在自身释放前开始构建、且成功提交的前置预算任务最终总数，随相关事件一并导出到 CSV 和 JSON；不能解释成标记时刻的累计量。未承担快启动任务的核可以没有 first-packet 事件。
+
+所有时间均由 scalar `asc_get_system_cycle()` 记录，不新增仅为计时的 CQ 轮询或通信排空。跨核、跨 rank 的首次数据到达、首波 block 覆盖率仍需结合 packet ready、`kDispatched` 和 consumer 的观察，不能从本核释放通知推断。
 
 ## 性能采样与统计
 

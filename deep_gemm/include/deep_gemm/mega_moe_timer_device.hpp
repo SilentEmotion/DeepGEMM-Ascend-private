@@ -58,6 +58,20 @@ public:
         asc_store_dev(pair, start);
         asc_store_dev(pair + 1, end);
     }
+    // AIV1 observations use the scalar system counter; no extra pipe/CQ wait.
+    __aicore__ void fast_mark(FastStartTiming field) {
+        if (data_ != nullptr and lane_ < N_CORE_COUNT and lane_ % 3 == 2)
+            asc_store_dev(data_ + WORK_TAG_BASE + (lane_ / 3) * WORK_TAGS_PER_CORE + FAST_START_OFFSET + field,
+                          static_cast<int64_t>(asc_get_system_cycle()));
+    }
+    __aicore__ void fast_counts(uint32_t packets, uint32_t rows, uint64_t bytes) {
+        if (data_ == nullptr or lane_ >= N_CORE_COUNT or lane_ % 3 != 2)
+            return;
+        auto dst = data_ + WORK_TAG_BASE + (lane_ / 3) * WORK_TAGS_PER_CORE + FAST_START_OFFSET + FAST_START_COUNTS_OFFSET;
+        asc_store_dev(dst, static_cast<int64_t>(packets));
+        asc_store_dev(dst + 1, static_cast<int64_t>(rows));
+        asc_store_dev(dst + 2, static_cast<int64_t>(bytes));
+    }
     __aicore__ void flush() {
         if (data_ == nullptr or lane_ >= N_CORE_COUNT)
             return;
@@ -78,6 +92,8 @@ public:
     __aicore__ uint32_t begin(DynamicTimingType) { return 0; }
     __aicore__ void finish(DynamicTimingType, uint32_t) {}
     __aicore__ void annotate(DynamicTimingType, uint32_t, uint32_t) {}
+    __aicore__ void fast_mark(FastStartTiming) {}
+    __aicore__ void fast_counts(uint32_t, uint32_t, uint64_t) {}
     __aicore__ void flush() {}
 };
 

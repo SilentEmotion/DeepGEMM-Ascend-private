@@ -383,10 +383,14 @@ def test(local_rank, args):
         capacity = max(tokens, 1) if capacity is None else capacity
         num_bytes = deep_gemm._C.get_symm_buffer_size_for_mega_moe(
             num_ranks, experts, capacity, topk, hidden, intermediate, 'fp8xfp4', 'swiglu', shared,
-            5 if policies[config].union_sync == 'v5' else 0)[0]
+            5 if policies[config].union_sync == 'v5' else 0,
+            **({'dispatch_urma_write': True} if getattr(args, 'dispatch_urma_write', False) else {}))[0]
         return num_bytes, capacity, experts, topk, shared
 
     policies = {config: select_policy(config) for config in args.configs}
+    if getattr(args, 'dispatch_urma_write', False):
+        assert all(policy.combine_urma and policy.union_sync is None for policy in policies.values()), \
+            '--dispatch-urma-write requires low-latency V0 Combine URMA for every case'
     rank_hosts = [r // args.num_processes for r in range(num_ranks)]
     bases = {}
     # 两种布局分别复用一块 GM。URMA 在分片 JIT 前由全 rank 一起建链。
@@ -398,7 +402,8 @@ def test(local_rank, args):
         base = deep_gemm.SymmBuffer(
             group, experts, max(tokens, 1) if capacity is None else capacity, topk, hidden, intermediate,
             num_shared_experts=shared, union_sync=union_sync,
-            union_port_ids=rank_hosts if union_sync else None)
+            union_port_ids=rank_hosts if union_sync else None,
+            **({'dispatch_urma_write': True} if getattr(args, 'dispatch_urma_write', False) else {}))
         if any(policies[config].combine_urma for config in layout_configs):
             base.prepare_combine_urma(None if num_ranks == 8 and args.num_processes == 8 else rank_hosts)
         bases[union_sync] = base
@@ -541,6 +546,8 @@ if __name__ == '__main__':
                         help='routing distribution: uniform (default), skew, or exact balanced routing')
     parser.add_argument('--low-latency', choices=('auto', '0', '1'), default='1',
                         help='default: low-latency path; use auto or 0 for other paths')
+    parser.add_argument('--dispatch-urma-write', action='store_true',
+                        help='enable source-pushed fast-start Dispatch on a fresh V0 buffer')
     parser.add_argument('--combine-policy', choices=('auto', 'mte'), default='auto',
                         help='select the EP64 Flash Combine backend automatically, or force MTE')
     parser.add_argument('--num-correctness-tests', type=int, default=10, help='repeated runs across two inputs; 0 skips correctness')

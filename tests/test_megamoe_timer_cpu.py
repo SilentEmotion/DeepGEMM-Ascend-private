@@ -291,6 +291,37 @@ class TimerTests(unittest.TestCase):
         totals = [e for e in trace['traceEvents'] if e['name'] == 'AIV_METADATA']
         self.assertTrue(all(e['ph'] == 'i' for e in totals))
 
+    def test_fast_start_observations_preserve_issue_and_final_counts(self):
+        raw = Raw()
+        base = timer.WORK_TAG_BASE + timer.FAST_START_OFFSET
+        for index, value in enumerate((1200, 2200, 1300, 2100, 2, 17, 89760)):
+            raw.data[base + index] = value
+        with TemporaryDirectory() as directory:
+            timer.export_trace(raw, directory)
+            trace = json.loads((Path(directory) / 'rank0000_timer.json').read_text())
+            with (Path(directory) / 'rank0000_timer.csv').open() as stream:
+                rows = list(csv.DictReader(stream))
+        selected = {e['name']: e for e in trace['traceEvents']
+                    if e['name'] in (*timer.FAST_START_MARKS, timer.FAST_START_ISSUE)}
+        self.assertEqual(len(selected), 3)
+        self.assertTrue(all(selected[name]['ph'] == 'i' for name in timer.FAST_START_MARKS))
+        issue = selected[timer.FAST_START_ISSUE]
+        self.assertEqual((issue['tid'], issue['cat'], issue['dur']), (2, 'issue', .8))
+        self.assertEqual(issue['args']['fast_payload_bytes'], 89760)
+        release = next(r for r in rows if r['family'] == timer.FAST_START_MARKS[1])
+        self.assertEqual((release['fast_packets'], release['fast_rows']), ('2', '17'))
+
+    def test_v10_ignores_reserved_fast_start_storage(self):
+        raw = Raw(protocol=10)
+        raw.data[timer.WORK_TAG_BASE + timer.FAST_START_OFFSET] = 999999
+        self.assertEqual(len(timer.decode(raw)), 96)
+
+    def test_fast_start_rejects_unpaired_first_issue(self):
+        raw = Raw()
+        raw.data[timer.WORK_TAG_BASE + timer.FAST_START_OFFSET + 2] = 1300
+        with self.assertRaisesRegex(ValueError, 'fast-start first issue'):
+            timer.decode(raw)
+
     def test_metadata_partition_rejects_missing_or_out_of_order_boundaries(self):
         for cuts in ((0, 0), (1900, 1800), (900, 1800), (1800, 4000)):
             with self.subTest(cuts=cuts):

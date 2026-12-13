@@ -22,8 +22,9 @@ class SymmBuffer:
     Use base to share one allocation across sequential configurations.
     This M128/N512 build uses V0; leave union_sync and union_port_ids unset.
     Data views borrow memory: keep a SymmBuffer owner alive until all accesses complete.
-    dispatch_urma_write=True adds cross-host Dispatch WRITEs on the prepared Combine
-    queues; use low_latency=True, combine_urma=True and no POD Union mapping.
+    dispatch_urma_write=True enables packet-priority fast-start Dispatch: cross-host
+    URMA WRITEs share prepared Combine queues, same-host inputs use MTE WRITEs.
+    Use low_latency=True, combine_urma=True and no POD Union mapping; create a fresh root.
     Views become invalid when the last owner releases its lease, even if the views are retained
     """
 

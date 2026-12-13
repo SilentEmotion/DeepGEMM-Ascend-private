@@ -30,6 +30,26 @@ constexpr uint32_t kJettyCacheBytesPerCore = 3200;
 constexpr uint32_t kNumDispatchThreads = 512;
 constexpr uint32_t kDispatchChunkRows = 16;
 
+// Initial fast-start trial settings; packet geometry and queue ownership stay fixed.
+#ifndef DEEP_GEMM_DISPATCH_FAST_PRE_PACKETS
+#define DEEP_GEMM_DISPATCH_FAST_PRE_PACKETS 8
+#endif
+#ifndef DEEP_GEMM_DISPATCH_FAST_SEND_CORES
+#define DEEP_GEMM_DISPATCH_FAST_SEND_CORES 32
+#endif
+#ifndef DEEP_GEMM_DISPATCH_FAST_EXPERTS
+#define DEEP_GEMM_DISPATCH_FAST_EXPERTS 1
+#endif
+#ifndef DEEP_GEMM_DISPATCH_FAST_CHUNKS
+#define DEEP_GEMM_DISPATCH_FAST_CHUNKS 1
+#endif
+constexpr uint32_t kDispatchFastPrePackets = DEEP_GEMM_DISPATCH_FAST_PRE_PACKETS;
+constexpr uint32_t kDispatchFastSendCores = DEEP_GEMM_DISPATCH_FAST_SEND_CORES;
+constexpr uint32_t kDispatchFastExperts = DEEP_GEMM_DISPATCH_FAST_EXPERTS;
+constexpr uint32_t kDispatchFastChunks = DEEP_GEMM_DISPATCH_FAST_CHUNKS;
+static_assert(kDispatchFastSendCores > 0 and kDispatchFastSendCores <= kNumAICores);
+static_assert(kDispatchFastExperts > 0 and kDispatchFastChunks > 0);
+
 // Packed count: arrivals [31:24], value [23:0]
 constexpr uint32_t kCountArrivalBit = 1u << 24;
 constexpr uint32_t kCountValueMask = kCountArrivalBit - 1;
@@ -393,6 +413,12 @@ public:
         dispatch_next_offset, dispatch_urma_write ? dispatch_storage.experts : 0u, dispatch_urma_write ? kL2SectorBytes : 1};
     Buffer<uint32_t> dispatch_source_rows{
         dispatch_next_offset, dispatch_urma_write ? dispatch_storage.experts : 0u, dispatch_urma_write ? kL2SectorBytes : 1};
+    // Local epochs coordinate route publication with a bounded AIV1 pre-submit phase.
+    // Keep these in root storage so sequential views use the same control addresses.
+    Buffer<uint64_t, kL2SectorBytes> dispatch_routes_ready{
+        dispatch_next_offset, dispatch_urma_write ? kNumAICores : 0u};
+    Buffer<uint64_t, kL2SectorBytes> dispatch_fast_release{
+        dispatch_next_offset, dispatch_urma_write ? kNumAICores : 0u};
     Buffer<uint8_t> dispatch_send{
         dispatch_next_offset, dispatch_packet_count * dispatch_packet_bytes, dispatch_urma_write ? kNumBufferAlignmentBytes : 1};
     Buffer<uint8_t> dispatch_inbox{

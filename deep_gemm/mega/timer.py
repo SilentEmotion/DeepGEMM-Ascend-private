@@ -9,7 +9,7 @@ import sys
 
 
 # Keep in sync with include/deep_gemm/mega_moe_timer.hpp.
-TIMER_PROTOCOL_VERSION = 10
+TIMER_PROTOCOL_VERSION = 11
 FIXED_NAMES = [
     'KERNEL_TIMING', 'AIV_METADATA', 'AIC_METADATA_WAIT', 'AIC_END_SYNC',
     'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC', 'AIV_FINAL_REDUCE_POLL',
@@ -44,6 +44,10 @@ WORK_TAGS_PER_CORE = len(WORK_FAMILIES) * MAX_DYNAMIC_ITER
 # followed by SIMT milestone flags. The raw allocation and all old offsets stay fixed.
 METADATA_BOUNDARIES_PER_CORE = 2
 METADATA_PARTITIONS = ('AIV_METADATA_ROUTE_SCAN', 'AIV_METADATA_SEND', 'AIV_METADATA_RECV_PREFIX')
+FAST_START_OFFSET = 32
+FAST_START_MARKS = ('AIV_FAST_ROUTES_READY', 'AIV_FAST_METADATA_RELEASE')
+FAST_START_ISSUE = 'AIV_FAST_FIRST_PACKET_ISSUE'
+FAST_START_COUNTS_OFFSET = 4
 TOTAL_BUFFER_SIZE = WORK_TAG_BASE + (N_CORE_COUNT // 3) * WORK_TAGS_PER_CORE
 VERSION_OFFSET = COUNTERS_PER_CORE - 1
 CYCLES_PER_US = 1000  # asc_get_system_cycle uses the 1 GHz system counter.
@@ -63,6 +67,8 @@ def allocate_timer(device):
 
 
 def category(family):
+    if family in FAST_START_MARKS:
+        return 'observation'
     if family in METADATA_PARTITIONS:
         return 'time_partition'
     if family in WORK_FAMILIES:
@@ -103,7 +109,7 @@ def _decode(raw, rank):
         raise ValueError(f'rank {rank}: expected {V4_BUFFER_SIZE} or {TOTAL_BUFFER_SIZE} int64 values, got {len(raw)}')
     legacy = len(raw) == V4_BUFFER_SIZE
     protocol = 4 if legacy else int(raw[VERSION_OFFSET])
-    if protocol not in ((4,) if legacy else (8, 9, TIMER_PROTOCOL_VERSION)):
+    if protocol not in ((4,) if legacy else (8, 9, 10, TIMER_PROTOCOL_VERSION)):
         raise ValueError(f'rank {rank}: unsupported timer version {protocol}')
     dynamic = DYNAMIC_NAMES_V4 if legacy else DYNAMIC_NAMES
     tags = TAG_FAMILIES_V4 if legacy else TAG_FAMILIES
@@ -171,6 +177,24 @@ def _decode(raw, rank):
                 for family, left, right in zip(METADATA_PARTITIONS, cuts, cuts[1:]):
                     events.append((rank, core, LANES[lane_idx], family, -1, left, right, None, None,
                                    {'partition_of': 'AIV_METADATA', 'boundary': 'scalar-observed SIMT milestone'}))
+        if protocol >= 11 and lane_idx == 2:
+            fast_base = WORK_TAG_BASE + core * WORK_TAGS_PER_CORE + FAST_START_OFFSET
+            stamps = [int(raw[fast_base + i]) for i in range(4)]
+            counts = [int(raw[fast_base + FAST_START_COUNTS_OFFSET + i]) for i in range(3)]
+            if any(value < 0 for value in counts):
+                raise ValueError(f'rank {rank} lane {lane}: invalid fast-start counts {counts}')
+            details = dict(zip(('fast_packets', 'fast_rows', 'fast_payload_bytes'), counts))
+            details['observation'] = 'AIV1 local observation; release is not rank-wide metadata exchange start'
+            for family, stamp in zip(FAST_START_MARKS, stamps[:2]):
+                if stamp:
+                    if not first <= stamp <= last:
+                        raise ValueError(f'rank {rank} lane {lane}: invalid {family} clock {stamp}')
+                    events.append((rank, core, LANES[lane_idx], family, -1, stamp, stamp, None, None, details))
+            begin, end = stamps[2:]
+            if begin or end:
+                if not first <= begin <= end <= last:
+                    raise ValueError(f'rank {rank} lane {lane}: invalid fast-start first issue {begin}, {end}')
+                events.append((rank, core, LANES[lane_idx], FAST_START_ISSUE, -1, begin, end, None, None, details))
         for event_type, family in enumerate(dynamic):
             count = int(raw[count_base + event_type])
             if not 0 <= count <= MAX_DYNAMIC_ITER:
@@ -188,6 +212,8 @@ def decode(raw, rank=0):
 
 
 def _track(lane, family):
+    if family in FAST_START_MARKS or family == FAST_START_ISSUE:
+        return 2
     if lane == 'AIC':
         return None if family.endswith('_WAIT') else 0
     if lane == 'AIV0':
@@ -205,7 +231,8 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
     stem = f'rank{rank:04d}_timer'
     with (directory / f'{stem}.csv').open('w', encoding='utf-8', newline='') as out:
         writer = csv.writer(out)
-        details = ('m_block', 'n_block', 'pass_id', 'rows', 'dispatch_pairs', 'completion')
+        details = ('m_block', 'n_block', 'pass_id', 'rows', 'dispatch_pairs', 'completion',
+                   'fast_packets', 'fast_rows', 'fast_payload_bytes')
         writer.writerow(('rank', 'core', 'lane', 'family', 'local_index', 'start_cycle', 'end_cycle',
                          'routed_tile', 'dispatch_rows', 'category', *details))
         for event in events:
@@ -237,6 +264,9 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
                 event.update(ph='i', s='t', args={'duration_us': duration})
             else:
                 event['dur'] = duration
+            if family in FAST_START_MARKS:
+                event.update(ph='i', s='t')
+                event.pop('dur', None)
             if details:
                 event['args'] = details
             if tile is not None:
@@ -255,6 +285,10 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
                        envelopes='Thread markers carry the full interval in args.duration_us',
                        clock='rank0-calibrated' if clock_alignment else 'rank-relative; not synchronized across ranks',
                        issue='Scalar command issue, not hardware completion',
+                       fast_start=('AIV1 observes local route readiness and signals its own metadata release. '
+                                   'First packet spans include local packing and request issue, not remote completion. '
+                                   'Counts are final per-owner totals, not a snapshot at each milestone.'
+                                   if protocol >= 11 else None),
                        metadata_partition=('Three consecutive intervals sum to AIV_METADATA per core. '
                                            'Boundaries include scalar observation latency; sending can overlap receiving.'
                                            if protocol >= 10 else None),
@@ -276,7 +310,7 @@ def main():
     args = parser.parse_args()
     size = args.raw.stat().st_size
     if size not in (V4_BUFFER_SIZE * 8, TOTAL_BUFFER_SIZE * 8):
-        parser.error(f'expected a v4, v8, v9 or v{TIMER_PROTOCOL_VERSION} timer buffer')
+        parser.error(f'expected a v4, v8, v9, v10 or v{TIMER_PROTOCOL_VERSION} timer buffer')
     raw = array('q')
     with args.raw.open('rb') as stream:
         raw.fromfile(stream, size // 8)
