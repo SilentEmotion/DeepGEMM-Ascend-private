@@ -33,6 +33,11 @@ constexpr uint32_t kDispatchChunkRows = 16;
 __aicore__ constexpr bool dispatch_mte_prefix(uint32_t local_expert, uint32_t chunk) {
     return local_expert < 2 and chunk == 0;
 }
+// Distribute warm packets by (peer, expert), independently of bulk URMA ownership.
+__aicore__ constexpr uint32_t dispatch_mte_expert(uint32_t prefix_index, uint32_t experts_per_rank) {
+    const uint32_t warm = experts_per_rank < 2 ? experts_per_rank : 2;
+    return prefix_index / warm * experts_per_rank + prefix_index % warm;
+}
 __aicore__ constexpr bool dispatch_mte_first_block(uint32_t local_expert, uint32_t max_source_rows) {
     return dispatch_mte_prefix(local_expert, 0) and max_source_rows <= kDispatchChunkRows;
 }

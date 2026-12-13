@@ -84,6 +84,26 @@ int main() {
     assert(layout::dispatch_mte_first_block(1, 1));
     assert(not layout::dispatch_mte_first_block(0, 17));
     assert(not layout::dispatch_mte_first_block(2, 16));
+    // Every warm packet has one owner; EP16 spreads the remote prefix to
+    // sixteen cores instead of giving eight cores two packets apiece.
+    for (uint32_t ranks : {8u, 16u, 32u, 64u}) {
+        for (uint32_t experts : {ranks, 384u}) {
+            const uint32_t local = experts / ranks, warm = local < 2 ? local : 2;
+            bool seen[384]{};
+            uint32_t packets_per_core[32]{};
+            for (uint32_t index = 0; index < ranks * warm; ++index) {
+                const uint32_t expert = layout::dispatch_mte_expert(index, local);
+                assert(expert < experts and not seen[expert]);
+                assert(layout::dispatch_mte_prefix(expert % local, 0));
+                seen[expert] = true;
+                if (expert / local >= 8) ++packets_per_core[index % 32];
+            }
+            for (uint32_t expert = 0; expert < experts; ++expert)
+                assert(seen[expert] == layout::dispatch_mte_prefix(expert % local, 0));
+            if (ranks == 16)
+                for (auto count : packets_per_core) assert(count <= 1);
+        }
+    }
     // Two warm experts per remote peer; never turn later chunks into MTE.
     for (uint32_t ranks : {8u, 16u, 32u, 64u}) {
         check_metadata_owner_ranges(ranks, 384);

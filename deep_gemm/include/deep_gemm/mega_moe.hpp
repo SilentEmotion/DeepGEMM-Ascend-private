@@ -1860,7 +1860,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     };
 
     uint32_t dispatch_expert = kWorkspace.dispatch_urma_write ? core_idx : kConfig.num_experts;
-    uint32_t dispatch_row = 0;
+    uint32_t dispatch_row = 0, dispatch_prefix_index = core_idx;
     bool dispatch_prefix_phase = true;
     bool dispatch_trace_started = false;
     uint32_t dispatch_source_trace = MAX_DYNAMIC_ITER, dispatch_peer_trace = MAX_DYNAMIC_ITER;
@@ -1868,7 +1868,22 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 #if DEEP_GEMM_COMBINE_URMA
         if constexpr (kWorkspace.dispatch_urma_write) {
             constexpr uint32_t experts_per_rank = kConfig.num_experts / kConfig.num_ranks;
+            constexpr uint32_t warm_experts = experts_per_rank < 2 ? experts_per_rank : 2;
+            const auto next_expert = [&]() __aicore__ {
+                if constexpr (kPrioritizeFirstPull) {
+                    if (dispatch_prefix_phase) {
+                        dispatch_prefix_index += kNumAICores;
+                        return;
+                    }
+                }
+                dispatch_expert += kNumAICores;
+            };
             while (true) {
+                if constexpr (kPrioritizeFirstPull) {
+                    if (dispatch_prefix_phase)
+                        dispatch_expert = dispatch_prefix_index < kConfig.num_ranks * warm_experts
+                            ? layout::dispatch_mte_expert(dispatch_prefix_index, experts_per_rank) : kConfig.num_experts;
+                }
                 if (prefix_only and not dispatch_prefix_phase)
                     break;
                 if (dispatch_expert >= kConfig.num_experts) {
@@ -1881,7 +1896,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 const uint32_t local_expert = dispatch_expert % experts_per_rank;
                 const uint32_t peer = dispatch_expert / experts_per_rank;
                 if (not jetty.has_peer(peer) or (dispatch_prefix_phase and local_expert >= 2)) {
-                    dispatch_expert += kNumAICores;
+                    next_expert();
                     continue;
                 }
                 if constexpr (kTimer) {
@@ -1905,7 +1920,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     dispatch_source_trace = MAX_DYNAMIC_ITER;
                 }
                 if (dispatch_row == total or (dispatch_prefix_phase and dispatch_row != 0)) {
-                    dispatch_expert += kNumAICores;
+                    next_expert();
                     dispatch_row = 0;
                     if constexpr (kTimer)
                         dispatch_trace_started = false;
