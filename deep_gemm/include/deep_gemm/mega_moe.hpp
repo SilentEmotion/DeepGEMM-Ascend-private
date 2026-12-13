@@ -1850,7 +1850,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     };
 
     uint32_t dispatch_expert = kWorkspace.dispatch_urma_write ? core_idx : kConfig.num_experts;
-    uint32_t dispatch_row = 0, dispatch_prefix_index = core_idx;
+    uint32_t dispatch_row = 0, dispatch_prefix_index = core_idx, dispatch_urma_index = core_idx;
     bool dispatch_prefix_phase = true;
     bool dispatch_trace_started = false;
     uint32_t dispatch_source_trace = MAX_DYNAMIC_ITER, dispatch_peer_trace = MAX_DYNAMIC_ITER;
@@ -1865,6 +1865,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                         dispatch_prefix_index += kNumAICores;
                         return;
                     }
+                    dispatch_urma_index += kNumAICores;
+                    return;
                 }
                 dispatch_expert += kNumAICores;
             };
@@ -1873,6 +1875,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     if (dispatch_prefix_phase)
                         dispatch_expert = dispatch_prefix_index < kConfig.num_ranks * warm_experts
                             ? layout::dispatch_mte_expert(dispatch_prefix_index, experts_per_rank) : kConfig.num_experts;
+                    else
+                        dispatch_expert = dispatch_urma_index < kConfig.num_experts
+                            ? layout::dispatch_urma_expert(dispatch_urma_index, kConfig.num_ranks, experts_per_rank) : kConfig.num_experts;
                 }
                 if (prefix_only and not dispatch_prefix_phase)
                     break;
@@ -2503,6 +2508,14 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             }
         }
         if (not defer_regular_work) {
+            if constexpr (kPrioritizeFirstPull) {
+                // Fill the next compute wave before another packet or epilogue
+                // consumes this turn. A blocked pull still allows both to run.
+                if (not first_pull_advanced and metadata_ready and pull.pool_block_idx < num_routed_m_blocks) {
+                    advance_dispatch_pull();
+                    first_pull_advanced = true;
+                }
+            }
             advance_epilogue(not kLowLatency);
             if (not dispatch_progressed)
                 dispatch_progressed = advance_dispatch_send();

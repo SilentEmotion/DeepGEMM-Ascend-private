@@ -80,6 +80,32 @@ static void check_metadata_owner_ranges(uint32_t ranks, uint32_t experts) {
 }
 
 int main() {
+    // Local-expert-major bulk assignment covers every packet exactly once,
+    // including later chunks of the two warm experts and zero/partial tails.
+    for (uint32_t ranks : {8u, 16u, 32u, 64u}) {
+        for (uint32_t experts : {ranks, 384u}) {
+            const uint32_t local = experts / ranks;
+            std::vector<uint32_t> owners(experts), packets(experts);
+            for (uint32_t core = 0; core < 32; ++core) {
+                for (uint32_t index = core; index < experts; index += 32) {
+                    const uint32_t expert = layout::dispatch_urma_expert(index, ranks, local);
+                    assert(expert < experts);
+                    assert(expert % local == index / ranks);
+                    ++owners[expert];
+                    const uint32_t rows = (expert * 19) % 34;
+                    for (uint32_t chunk = 0; chunk < layout::dispatch_chunk_count(rows); ++chunk)
+                        if (not layout::dispatch_mte_prefix(expert % local, chunk))
+                            ++packets[expert];
+                }
+            }
+            for (uint32_t expert = 0; expert < experts; ++expert) {
+                const uint32_t rows = (expert * 19) % 34;
+                const uint32_t chunks = layout::dispatch_chunk_count(rows);
+                assert(owners[expert] == 1);
+                assert(packets[expert] == chunks - (rows > 0 and layout::dispatch_mte_prefix(expert % local, 0)));
+            }
+        }
+    }
     // Every warm packet has one owner; EP16 spreads the remote prefix to
     // sixteen cores instead of giving eight cores two packets apiece.
     for (uint32_t ranks : {8u, 16u, 32u, 64u}) {

@@ -38,6 +38,10 @@ __aicore__ constexpr uint32_t dispatch_mte_expert(uint32_t prefix_index, uint32_
     const uint32_t warm = experts_per_rank < 2 ? experts_per_rank : 2;
     return prefix_index / warm * experts_per_rank + prefix_index % warm;
 }
+// Feed the same next expert on every peer before moving to later experts.
+__aicore__ constexpr uint32_t dispatch_urma_expert(uint32_t index, uint32_t num_ranks, uint32_t experts_per_rank) {
+    return index % num_ranks * experts_per_rank + index / num_ranks;
+}
 
 // A compact source region contains whole aligned packets, including partial tails.
 constexpr uint32_t kDispatchHeaderBytes = 32;
