@@ -80,10 +80,6 @@ static void check_metadata_owner_ranges(uint32_t ranks, uint32_t experts) {
 }
 
 int main() {
-    assert(layout::dispatch_mte_first_block(0, 16));
-    assert(layout::dispatch_mte_first_block(1, 1));
-    assert(not layout::dispatch_mte_first_block(0, 17));
-    assert(not layout::dispatch_mte_first_block(2, 16));
     // Every warm packet has one owner; EP16 spreads the remote prefix to
     // sixteen cores instead of giving eight cores two packets apiece.
     for (uint32_t ranks : {8u, 16u, 32u, 64u}) {

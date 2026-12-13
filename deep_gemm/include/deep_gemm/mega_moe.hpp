@@ -1551,7 +1551,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         uint32_t src_first_rank = 0, src_prefix = 0, src_count = 0;
     };
     DispatchPullState pull{.m_idx_in_block = core_idx, .expert = {.rank_idx = rank_idx}};
-    bool first_pull_layout_known = false, first_pull_mte_only = true;
+    bool first_pull_mte_only = true;
     // Spans can cross scheduler turns. Only the final store of the unit needs a fence.
     int64_t dispatch_start = 0, swiglu_start = 0, combine_start = 0;
     uint32_t dispatch_rows = 0, dispatch_pairs = 0, combine_rows = 0;
@@ -1585,22 +1585,6 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             pull.valid_m = pull.expert.advance_to(buffer, pull.pool_block_idx, &expert_m_begin, not metadata_ready);
             if (pull.valid_m == 0)
                 return;
-            if constexpr (kPrioritizeFirstPull) {
-                if (not first_pull_layout_known) {
-                    // A source with >16 rows also needs URMA chunk1+. Do not
-                    // hold its receiver waiting for traffic we have deferred.
-                    const auto ends = kWorkspace.expert_src_m_end.get_ptr(buffer,
-                        pull.expert.local_expert_idx * kConfig.src_m_end_gm_stride);
-                    uint32_t previous = 0, max_source_rows = 0;
-                    for (uint32_t source = 0; source < kConfig.num_ranks; ++source) {
-                        const uint32_t end = asc_load_dev(ends + source) & layout::kCountValueMask;
-                        max_source_rows = max(max_source_rows, end - previous);
-                        previous = end;
-                    }
-                    first_pull_mte_only = layout::dispatch_mte_first_block(pull.expert.local_expert_idx, max_source_rows);
-                    first_pull_layout_known = true;
-                }
-            }
             if (expert_m_begin == 0 or (kConfig.pod_union_fixed_m and not lag_enabled)) {
                 pull.src_m_end = kWorkspace.expert_src_m_end.get_ptr(buffer, pull.expert.local_expert_idx * kConfig.src_m_end_gm_stride);
                 for (uint32_t src_rank_idx = 0; src_rank_idx < kConfig.num_ranks; src_rank_idx += kDCacheLineBytes / sizeof(uint32_t))
@@ -1671,6 +1655,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                         uint64_t{src_rank_idx} * (kWorkspace.dispatch_storage.experts / kConfig.num_ranks) + pull.expert.local_expert_idx;
                     const uint32_t packet_prefix = asc_load_dev(kWorkspace.dispatch_inbox_packet_prefix.get_ptr(buffer, directory));
                     const uint32_t chunk = src_slot_idx / layout::kDispatchChunkRows;
+                    if constexpr (kPrioritizeFirstPull) {
+                        // Release ordinary sends as soon as this block needs a
+                        // non-prefix packet; no separate source-count scan.
+                        if (pull.pool_block_idx == 0 and not layout::dispatch_mte_prefix(pull.expert.local_expert_idx, chunk))
+                            first_pull_mte_only = false;
+                    }
                     const uint64_t packet_idx = uint64_t{src_rank_idx} * kWorkspace.dispatch_packets_per_source + packet_prefix + chunk;
                     inbox_packet = kWorkspace.dispatch_inbox.get_ptr(buffer, packet_idx * kWorkspace.dispatch_packet_bytes);
                     // Poll the packet itself. The final SO WRITE releases its

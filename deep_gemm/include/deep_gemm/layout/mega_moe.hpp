@@ -38,9 +38,6 @@ __aicore__ constexpr uint32_t dispatch_mte_expert(uint32_t prefix_index, uint32_
     const uint32_t warm = experts_per_rank < 2 ? experts_per_rank : 2;
     return prefix_index / warm * experts_per_rank + prefix_index % warm;
 }
-__aicore__ constexpr bool dispatch_mte_first_block(uint32_t local_expert, uint32_t max_source_rows) {
-    return dispatch_mte_prefix(local_expert, 0) and max_source_rows <= kDispatchChunkRows;
-}
 
 // A compact source region contains whole aligned packets, including partial tails.
 constexpr uint32_t kDispatchHeaderBytes = 32;
