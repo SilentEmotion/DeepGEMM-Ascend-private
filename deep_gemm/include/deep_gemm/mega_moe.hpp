@@ -1843,7 +1843,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 #if DEEP_GEMM_COMBINE_URMA
         if constexpr (kWorkspace.dispatch_urma_write) {
             constexpr uint32_t experts_per_rank = kConfig.num_experts / kConfig.num_ranks;
-            constexpr uint32_t fast_experts = min(layout::kDispatchFastExperts, experts_per_rank);
+            constexpr uint32_t fast_experts = layout::kDispatchFastExperts < experts_per_rank ? layout::kDispatchFastExperts : experts_per_rank;
             if constexpr (layout::kDispatchFastPrePackets == 0)
                 release_dispatch_metadata();
             if (core_idx >= layout::kDispatchFastSendCores) {
@@ -1852,8 +1852,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 return false;
             }
             if (not dispatch_routes_ready) {
-                constexpr uint32_t metadata_cores = min(max(kConfig.num_ranks,
-                    ceil_div(kConfig.num_experts, uint32_t{layout::kL2SectorBytes / sizeof(uint32_t)})), kNumAICores);
+                constexpr uint32_t count_cores = ceil_div(kConfig.num_experts, uint32_t{deep_gemm::kL2SectorBytes / sizeof(uint32_t)});
+                constexpr uint32_t route_cores = kConfig.num_ranks > count_cores ? kConfig.num_ranks : count_cores;
+                constexpr uint32_t metadata_cores = route_cores < kNumAICores ? route_cores : kNumAICores;
                 for (uint32_t owner = 0; owner < metadata_cores; ++owner)
                     if (asc_load_dev(kWorkspace.dispatch_routes_ready.get_ptr(buffer, owner)) != current_epoch)
                         return false;
