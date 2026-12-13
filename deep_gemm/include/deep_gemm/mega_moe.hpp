@@ -1944,25 +1944,24 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 const auto routes = kWorkspace.expert_token_topk_idx.get_ptr(buffer,
                     uint64_t{dispatch_expert} * kConfig.num_src_slots_per_expert + dispatch_row);
 
-                // Borrow the receive scratch only after all its outstanding stores finish.
-                wait<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
+                // Reuse each receive slot after its stores; overlap packing across the three slots.
                 for (uint32_t row = 0; row < count; ++row) {
+                    const uint32_t stage_idx = row % kNumPullStages;
+                    wait<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx);
                     const uint32_t token = asc_load_dev(routes + row) / kConfig.num_topk;
-                    copy_gm_to_ub(ub_pull_token[0], kWorkspace.input.acts.data.get_ptr(buffer, uint64_t{token} * kConfig.hidden),
+                    copy_gm_to_ub(ub_pull_token[stage_idx], kWorkspace.input.acts.data.get_ptr(buffer, uint64_t{token} * kConfig.hidden),
                                   kConfig.hidden, asc_load_l2_cache_mode::NOTALLOC_KEEP);
-                    copy_gm_to_ub(ub_pull_sf[0].ptr(), kWorkspace.input.acts.sf.get_ptr(buffer, uint64_t{token} * kConfig.num_input_sf_pairs),
+                    copy_gm_to_ub(ub_pull_sf[stage_idx].ptr(), kWorkspace.input.acts.sf.get_ptr(buffer, uint64_t{token} * kConfig.num_input_sf_pairs),
                                   1, kConfig.num_input_sf_pairs, kConfig.num_input_sf_pairs * sizeof(int16_t),
                                   asc_load_l2_cache_mode::NOTALLOC_KEEP);
-                    notify<PIPE_MTE2, PIPE_MTE3>(kPullFull, 0);
-                    wait<PIPE_MTE2, PIPE_MTE3>(kPullFull, 0);
-                    copy_ub_to_gm(x + uint64_t{row} * kConfig.hidden, ub_pull_token[0].ptr(),
+                    notify<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
+                    wait<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
+                    copy_ub_to_gm(x + uint64_t{row} * kConfig.hidden, ub_pull_token[stage_idx].ptr(),
                                   1, kConfig.hidden, kConfig.hidden, kWriteThroughShare);
-                    copy_ub_to_gm(sf + uint64_t{row} * kConfig.num_input_sf_pairs, ub_pull_sf[0].ptr(),
+                    copy_ub_to_gm(sf + uint64_t{row} * kConfig.num_input_sf_pairs, ub_pull_sf[stage_idx].ptr(),
                                   1, kConfig.num_input_sf_pairs, kConfig.num_input_sf_pairs * sizeof(int16_t), kWriteThroughShare);
-                    notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, 0);
-                    wait<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, 0);
+                    notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx);
                 }
-                notify<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
                 wait_for_stores();
                 asc_store_dev(reinterpret_cast<__gm__ uint64_t*>(packet), current_epoch);
                 asc_sync_data_barrier(DSB_DDR);
