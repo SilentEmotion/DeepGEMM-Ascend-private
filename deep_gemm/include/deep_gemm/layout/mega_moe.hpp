@@ -33,6 +33,9 @@ constexpr uint32_t kDispatchChunkRows = 16;
 __aicore__ constexpr bool dispatch_mte_prefix(uint32_t local_expert, uint32_t chunk) {
     return local_expert < 2 and chunk == 0;
 }
+__aicore__ constexpr bool dispatch_mte_first_block(uint32_t local_expert, uint32_t max_source_rows) {
+    return dispatch_mte_prefix(local_expert, 0) and max_source_rows <= kDispatchChunkRows;
+}
 
 // A compact source region contains whole aligned packets, including partial tails.
 constexpr uint32_t kDispatchHeaderBytes = 32;

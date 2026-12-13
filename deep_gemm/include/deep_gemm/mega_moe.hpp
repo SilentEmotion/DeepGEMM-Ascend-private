@@ -1375,6 +1375,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     constexpr bool kSentinel = kLowLatency and kUseSentinelCombine;
     const uint64_t active_bank = kSentinel ? (current_epoch & 1ull) : 0ull;
     constexpr bool kHasSharedExperts = kConfig.num_shared_experts > 0;
+    constexpr bool kPrioritizeFirstPull = kWorkspace.dispatch_urma_write and kLowLatency and
+                                          kConfig.pod_union_sync == layout::PodUnionSync::kOff;
     constexpr uint32_t num_first_wave_blocks = ceil_div(kNumAICores, kConfig.get_num_linear1_n_blocks());
 
     constexpr uint32_t kNumOutputSFPairs = 2;
@@ -1549,6 +1551,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         uint32_t src_first_rank = 0, src_prefix = 0, src_count = 0;
     };
     DispatchPullState pull{.m_idx_in_block = core_idx, .expert = {.rank_idx = rank_idx}};
+    bool first_pull_layout_known = false, first_pull_mte_only = true;
     // Spans can cross scheduler turns. Only the final store of the unit needs a fence.
     int64_t dispatch_start = 0, swiglu_start = 0, combine_start = 0;
     uint32_t dispatch_rows = 0, dispatch_pairs = 0, combine_rows = 0;
@@ -1582,6 +1585,22 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             pull.valid_m = pull.expert.advance_to(buffer, pull.pool_block_idx, &expert_m_begin, not metadata_ready);
             if (pull.valid_m == 0)
                 return;
+            if constexpr (kPrioritizeFirstPull) {
+                if (not first_pull_layout_known) {
+                    // A source with >16 rows also needs URMA chunk1+. Do not
+                    // hold its receiver waiting for traffic we have deferred.
+                    const auto ends = kWorkspace.expert_src_m_end.get_ptr(buffer,
+                        pull.expert.local_expert_idx * kConfig.src_m_end_gm_stride);
+                    uint32_t previous = 0, max_source_rows = 0;
+                    for (uint32_t source = 0; source < kConfig.num_ranks; ++source) {
+                        const uint32_t end = asc_load_dev(ends + source) & layout::kCountValueMask;
+                        max_source_rows = max(max_source_rows, end - previous);
+                        previous = end;
+                    }
+                    first_pull_mte_only = layout::dispatch_mte_first_block(pull.expert.local_expert_idx, max_source_rows);
+                    first_pull_layout_known = true;
+                }
+            }
             if (expert_m_begin == 0 or (kConfig.pod_union_fixed_m and not lag_enabled)) {
                 pull.src_m_end = kWorkspace.expert_src_m_end.get_ptr(buffer, pull.expert.local_expert_idx * kConfig.src_m_end_gm_stride);
                 for (uint32_t src_rank_idx = 0; src_rank_idx < kConfig.num_ranks; src_rank_idx += kDCacheLineBytes / sizeof(uint32_t))
@@ -1845,11 +1864,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     bool dispatch_prefix_phase = true;
     bool dispatch_trace_started = false;
     uint32_t dispatch_source_trace = MAX_DYNAMIC_ITER, dispatch_peer_trace = MAX_DYNAMIC_ITER;
-    const auto advance_dispatch_send = [&]() __aicore__ {
+    const auto advance_dispatch_send = [&](bool prefix_only = false) __aicore__ {
 #if DEEP_GEMM_COMBINE_URMA
         if constexpr (kWorkspace.dispatch_urma_write) {
             constexpr uint32_t experts_per_rank = kConfig.num_experts / kConfig.num_ranks;
             while (true) {
+                if (prefix_only and not dispatch_prefix_phase)
+                    break;
                 if (dispatch_expert >= kConfig.num_experts) {
                     if (not dispatch_prefix_phase)
                         break;
@@ -2452,8 +2473,35 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         if (not kLowLatency and metadata_ready)
             advance_combine_completion();
 
-        advance_epilogue(not kLowLatency);
-        const bool dispatch_progressed = advance_dispatch_send();
+        bool first_pull_advanced = false, defer_regular_work = false;
+        bool dispatch_progressed = false;
+        if constexpr (kPrioritizeFirstPull) {
+            // Observe counts even while shared epilogue is deferred. Empty
+            // ranks must not enter an unchecked ExpertCursor traversal.
+            if (not metadata_ready and
+                asc_load_dev(kWorkspace.progress.metadata_ready.get_ptr(buffer, core_idx)) == layout::kMetadataComplete) {
+                asc_sync_data_barrier(DSB_DDR);
+                num_routed_m_blocks = asc_load_dev(routed_m_block_count_ptr) & layout::kCountValueMask;
+                metadata_ready = true;
+            }
+            const bool first_pull_pending = pull.pool_block_idx == 0 and (not metadata_ready or num_routed_m_blocks > 0);
+            if (dispatch_prefix_phase or first_pull_pending) {
+                // Keep the prefix's MTE3 drain clear of shared SwiGLU stores.
+                // Warm sends remain enabled so receivers can make progress.
+                dispatch_progressed = advance_dispatch_send(true);
+                if (first_pull_pending) {
+                    advance_dispatch_pull();
+                    first_pull_advanced = true;
+                }
+                defer_regular_work = dispatch_prefix_phase or
+                    (first_pull_pending and pull.pool_block_idx == 0 and first_pull_mte_only);
+            }
+        }
+        if (not defer_regular_work) {
+            advance_epilogue(not kLowLatency);
+            if (not dispatch_progressed)
+                dispatch_progressed = advance_dispatch_send();
+        }
 
         if constexpr (kConfig.pod_union_phases) {
             if (metadata_ready and not phase0_released and pull.pool_block_idx == phase0_blocks and push.pool_block_idx == phase0_blocks) {
@@ -2487,8 +2535,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
         // Advance pull and push independently of epilogue readiness
         // Prefix-ready experts can fill the first compute wave before metadata fully retires.
-        if ((metadata_ready and pull.pool_block_idx < pull_limit) or
-            (not kConfig.pod_union_phases and not kConfig.pod_union_fixed_m and not metadata_ready and kLowLatency and pull.pool_block_idx < num_first_wave_blocks))
+        if (not first_pull_advanced and ((metadata_ready and pull.pool_block_idx < pull_limit) or
+            (not kConfig.pod_union_phases and not kConfig.pod_union_fixed_m and not metadata_ready and kLowLatency and pull.pool_block_idx < num_first_wave_blocks)))
             advance_dispatch_pull();
         // D1 的最后一笔 pull 提交后立刻冻结 C1，先排空再进入 D2。
         if (metadata_ready and push.pool_block_idx < push_limit and

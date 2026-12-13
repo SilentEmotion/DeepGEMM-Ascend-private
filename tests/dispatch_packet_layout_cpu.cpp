@@ -80,6 +80,10 @@ static void check_metadata_owner_ranges(uint32_t ranks, uint32_t experts) {
 }
 
 int main() {
+    assert(layout::dispatch_mte_first_block(0, 16));
+    assert(layout::dispatch_mte_first_block(1, 1));
+    assert(not layout::dispatch_mte_first_block(0, 17));
+    assert(not layout::dispatch_mte_first_block(2, 16));
     // Two warm experts per remote peer; never turn later chunks into MTE.
     for (uint32_t ranks : {8u, 16u, 32u, 64u}) {
         check_metadata_owner_ranges(ranks, 384);
