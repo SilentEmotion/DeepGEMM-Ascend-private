@@ -1445,6 +1445,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     constexpr uint32_t wqe_addr = aligned(jetty_state_addr + static_cast<uint32_t>(sizeof(JettyState)), uint32_t{64});
     static_assert(aligned(static_cast<uint32_t>(sizeof(JettyState)), kDataBlockBytes) <= layout::kJettyCacheBytesPerCore);
     static_assert(wqe_addr + (kCombineWqeRows + 1) * urma::kNumWQEBBBytes <= UBSizeBytes);
+    constexpr ub_ptr<uint32_t> ub_dispatch_counts(1,
+        kWorkspace.dispatch_urma_write ? aligned(kConfig.num_experts, uint32_t{8}) : 0u,
+        aligned(wqe_addr + (kCombineWqeRows + 1) * urma::kNumWQEBBBytes, uint32_t{32}));
+    static_assert(ub_dispatch_counts.offset(1) <= UBSizeBytes, "AIV1 Dispatch counts UB overflow");
     auto jetty_state = reinterpret_cast<__ubuf__ JettyState*>(static_cast<uint64_t>(jetty_state_addr));
     const auto jetty_cache_gm = kWorkspace.urma_jetty_cache.get_ptr(buffer, static_cast<uint64_t>(core_idx) * layout::kJettyCacheBytesPerCore);
     urma::Jetty<kConfig.num_ranks, 1, kCombineWqeRows + 1, kCombineWqeDone> jetty(
@@ -1859,8 +1863,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     if (asc_load_dev(kWorkspace.dispatch_routes_ready.get_ptr(buffer, owner)) != current_epoch)
                         return false;
                 asc_sync_data_barrier(DSB_DDR);
-                dispatch_routes_ready = true;
                 timer.fast_mark(FAST_ROUTES_READY);
+                // Counts are immutable for this epoch. Replay the shared packet order from UB.
+                copy_gm_to_ub(ub_dispatch_counts.ptr(), kWorkspace.dispatch_source_rows.get_ptr(buffer),
+                              1, kConfig.num_experts, kConfig.num_experts * sizeof(uint32_t));
+                notify<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
+                wait<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
+                dispatch_routes_ready = true;
             }
             while (dispatch_expert < kConfig.num_experts) {
                 const uint32_t expert_limit = dispatch_candidate_phase ? fast_experts : experts_per_rank;
@@ -1868,8 +1877,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     dispatch_expert_chunks = 0;
                     for (uint32_t peer = 0; peer < kConfig.num_ranks; ++peer) {
                         if (peer == rank_idx) continue;
-                        const uint32_t rows = asc_load_dev(kWorkspace.dispatch_source_rows.get_ptr(
-                            buffer, peer * experts_per_rank + dispatch_local_expert));
+                        const uint32_t rows = ub_dispatch_counts.ptr()[peer * experts_per_rank + dispatch_local_expert];
                         dispatch_expert_chunks = max(dispatch_expert_chunks, ceil_div(rows, layout::kDispatchChunkRows));
                     }
                 }
@@ -1906,7 +1914,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 const uint32_t peer = (rank_idx + 1 + dispatch_peer_visit) % kConfig.num_ranks;
                 dispatch_expert = peer * experts_per_rank + dispatch_local_expert;
                 dispatch_row = dispatch_chunk * layout::kDispatchChunkRows;
-                const uint32_t total = asc_load_dev(kWorkspace.dispatch_source_rows.get_ptr(buffer, dispatch_expert));
+                const uint32_t total = ub_dispatch_counts.ptr()[dispatch_expert];
                 if (peer == rank_idx or dispatch_row >= total) {
                     ++dispatch_peer_visit;
                     continue;
