@@ -1767,6 +1767,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                         uint64_t{row} * kConfig.num_input_sf_pairs;
                 }
             }
+            if (inbox_input) {
+                // Diagnostic: complete a first read before reloading the same payload.
+                copy_gm_to_ub(ub_pull_token[stage_idx], token_input,
+                              rows, kConfig.hidden, src_stride * kConfig.hidden, kConfig.hidden,
+                              asc_load_l2_cache_mode::NOTALLOC_DROP);
+                copy_gm_to_ub(ub_pull_sf[stage_idx].ptr(), scale_input,
+                              rows, kConfig.num_input_sf_pairs, src_stride * sf_bytes,
+                              asc_load_l2_cache_mode::NOTALLOC_DROP);
+                asc_sync_pipe(PIPE_MTE2);
+            }
             copy_gm_to_ub(ub_pull_token[stage_idx],
                           token_input,
                           rows, kConfig.hidden, src_stride * kConfig.hidden, kConfig.hidden,
