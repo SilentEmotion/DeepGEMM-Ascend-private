@@ -110,6 +110,7 @@ constexpr PipeEvent<PIPE_V, PIPE_S> kSentinelChecked{5};
 constexpr PipeEvent<PIPE_MTE3, PIPE_MTE2> kTokenMetaUBEmpty{3};
 constexpr PipeEvent<PIPE_MTE2, PIPE_S> kTokenMetaFull{1};
 constexpr PipeEvent<PIPE_MTE2, PIPE_S> kDispatchTokenFull{2};
+constexpr PipeEvent<PIPE_S, PIPE_MTE3> kDispatchCommitReady{0};
 constexpr PipeEvent<PIPE_MTE2, PIPE_S> kTailProbeFull{3};
 constexpr uint32_t kSentinelStatusBytes = 256;
 constexpr uint32_t kSentinelHeaderBytes = 2 * kSentinelStatusBytes;
@@ -1994,9 +1995,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     // completes before the epoch release and any following URMA WQE.
                     asc_sync_pipe(PIPE_MTE3);
                     wait_for_stores();
+                    // Retire partial GM cache lines before the in-packet release.
+                    asc_dcci_entire_out();
+                    asc_sync_data_barrier(DSB_DDR);
+                    notify<PIPE_S, PIPE_MTE3>(kDispatchCommitReady);
+                    wait<PIPE_S, PIPE_MTE3>(kDispatchCommitReady);
                     copy_ub_to_gm(commit, ub_mte_control[1].template ptr<uint8_t>(),
                                   1, 32, 32, kWriteThroughShare);
                     wait_for_stores();
+                    asc_dcci_entire_out();
+                    asc_sync_data_barrier(DSB_DDR);
                     notify<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
                     if constexpr (kTimer)
                         timer.finish_send(AIV_DISPATCH_WRITE_ISSUE, dispatch_barrier_trace, dispatch_expert,
