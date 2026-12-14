@@ -1994,6 +1994,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     // completes before the epoch release and any following URMA WQE.
                     asc_sync_pipe(PIPE_MTE3);
                     wait_for_stores();
+                    // Fence the prefix payload at DDR before publishing its epoch.
+                    asc_sync_data_barrier(DSB_DDR);
                     copy_ub_to_gm(commit, ub_mte_control[1].template ptr<uint8_t>(),
                                   1, 32, 32, kWriteThroughShare);
                     wait_for_stores();
