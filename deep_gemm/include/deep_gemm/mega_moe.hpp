@@ -1767,14 +1767,20 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                         uint64_t{row} * kConfig.num_input_sf_pairs;
                 }
             }
+            // MTE prefix stores use write-through-share; test a cache-allocating
+            // receive path independently of the URMA payload read policy.
+            const bool mte_inbox_input = inbox_input and
+                layout::dispatch_mte_prefix(pull.expert.local_expert_idx, src_slot_idx / layout::kDispatchChunkRows);
             copy_gm_to_ub(ub_pull_token[stage_idx],
                           token_input,
                           rows, kConfig.hidden, src_stride * kConfig.hidden, kConfig.hidden,
+                          mte_inbox_input ? asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM :
                           inbox_input ? asc_load_l2_cache_mode::NOTALLOC_DROP :
                               (kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM));
             copy_gm_to_ub(ub_pull_sf[stage_idx].ptr(),
                           scale_input,
                           rows, kConfig.num_input_sf_pairs, src_stride * sf_bytes,
+                          mte_inbox_input ? asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM :
                           inbox_input ? asc_load_l2_cache_mode::NOTALLOC_DROP :
                               (kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM));
             // 一个 Full 覆盖整个 MTE2 批次，MTE3 最后归还两份 Empty。
