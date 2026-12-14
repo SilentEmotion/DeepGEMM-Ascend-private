@@ -1,5 +1,7 @@
 # URMA Dispatch packet 内联 ready 迁移
 
+本文记录历史包尾版本。当前 Dispatch 改为每 480B payload 附带 32B flag，并删除整包 commit tail，见 [512B 分段设计](2026-12-14-dispatch-inline512.md)。本文后续的设备结果均属于历史版本。
+
 基线：`9c2730099c5ce95548ef617218a0b4bd5b8d26a1`。
 
 ## 改动与目的

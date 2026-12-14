@@ -43,8 +43,29 @@ __aicore__ constexpr uint32_t dispatch_urma_expert(uint32_t index, uint32_t num_
     return index % num_ranks * experts_per_rank + index / num_ranks;
 }
 
-// A compact source region contains whole aligned packets, including partial tails.
-constexpr uint32_t kDispatchHeaderBytes = 32;
+// Each transport unit orders its 480B payload before its trailing 32B flag.
+// Both token slots and transport units start at a 512B-aligned address.
+constexpr uint32_t kDispatchUnitBytes = 512, kDispatchFlagBytes = 32;
+constexpr uint32_t kDispatchPayloadBytes = kDispatchUnitBytes - kDispatchFlagBytes;
+__aicore__ constexpr uint32_t dispatch_token_units(uint32_t hidden) {
+    const uint32_t bytes = hidden + hidden / MX_SF_DIVISOR * sizeof(int16_t);
+    return (bytes + kDispatchPayloadBytes - 1) / kDispatchPayloadBytes;
+}
+__aicore__ constexpr uint32_t dispatch_token_bytes(uint32_t hidden) {
+    return dispatch_token_units(hidden) * kDispatchUnitBytes;
+}
+__aicore__ constexpr uint32_t dispatch_payload_offset(uint32_t raw_offset) {
+    return raw_offset / kDispatchPayloadBytes * kDispatchUnitBytes + raw_offset % kDispatchPayloadBytes;
+}
+// Flags are loaded into contiguous UB rows before this check. Compare every
+// 64-bit word so a partially arrived flag cannot release the token.
+template <typename Ptr>
+__aicore__ inline bool dispatch_flags_ready(Ptr flags, uint32_t units, uint64_t epoch) {
+    for (uint32_t i = 0; i < units * kDispatchFlagBytes / sizeof(uint64_t); ++i)
+        if (flags[i] != epoch)
+            return false;
+    return true;
+}
 __aicore__ constexpr uint32_t dispatch_chunk_count(uint32_t rows) {
     return (rows + kDispatchChunkRows - 1) / kDispatchChunkRows;
 }
@@ -53,12 +74,6 @@ __aicore__ constexpr uint32_t dispatch_count_begin(uint32_t expert, uint32_t loc
 }
 __aicore__ constexpr uint32_t dispatch_count_end(uint32_t end, uint32_t local_experts) {
     return (end + local_experts - 1) / local_experts * local_experts;
-}
-__aicore__ constexpr uint64_t dispatch_descriptor(uint32_t expert, uint32_t chunk, uint32_t rows) {
-    return uint64_t{expert} | (uint64_t{rows} << 16) | (uint64_t{chunk} << 32);
-}
-__aicore__ constexpr uint32_t dispatch_descriptor_rows(uint64_t descriptor) {
-    return (descriptor >> 16) & 0xffffu;
 }
 
 // Packed count: arrivals [31:24], value [23:0]
@@ -414,11 +429,10 @@ public:
     uint64_t dispatch_next_offset = dispatch_urma_write ? dispatch_storage.base : next_offset;
     const uint32_t dispatch_chunks_per_expert = dispatch_chunk_count(dispatch_storage.capacity);
     const uint64_t dispatch_packets_per_source = uint64_t{dispatch_storage.experts / config.num_ranks} * dispatch_chunks_per_expert;
-    // A 32B descriptor precedes X; scales follow actual_rows * hidden. The final
-    // aligned 32B is an in-packet commit tail, published by an SO WRITE.
-    const uint64_t dispatch_packet_bytes = aligned(uint64_t{kDispatchHeaderBytes + 32} + kDispatchChunkRows *
-        (dispatch_storage.hidden + static_cast<uint64_t>(dispatch_storage.hidden / MX_SF_DIVISOR) * sizeof(int16_t)), uint64_t{32});
-    const uint64_t dispatch_commit_offset = dispatch_packet_bytes - 32;
+    // A logical chunk holds 16 independently readable encoded tokens. The root
+    // token stride stays fixed across views, including a smaller active hidden.
+    const uint32_t dispatch_token_stride = dispatch_token_bytes(dispatch_storage.hidden);
+    const uint64_t dispatch_packet_bytes = uint64_t{kDispatchChunkRows} * dispatch_token_stride;
     const uint64_t dispatch_packet_count = dispatch_urma_write
         ? static_cast<uint64_t>(dispatch_storage.experts) * dispatch_chunks_per_expert : 0;
     Buffer<uint64_t, kL2SectorBytes> dispatch_source_epoch{

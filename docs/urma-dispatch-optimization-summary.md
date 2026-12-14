@@ -1,5 +1,7 @@
 # 从包到达到 GMM1 消费：URMA Dispatch 优化总结
 
+本文记录截至 `8437522` 的历史优化和测试。后续的 [512B 分段 data-as-flag](specs/2026-12-14-dispatch-inline512.md) 已删除本文所述的整包尾部 epoch。本文性能数据不代表分段 flag 版本。
+
 本文覆盖 `codex/urma-dispatch-data-as-flag-ep16` 分支上基线 `9c2730099c5ce95548ef617218a0b4bd5b8d26a1` 之后、截至 `685c8ac` 的 16 个提交。最后一次修改内核并完成 16P 测试的版本是 `8437522`。[完整提交差异](https://github.com/SilentEmotion/DeepGEMM-Ascend-private/compare/9c2730099c5ce95548ef617218a0b4bd5b8d26a1...685c8ac49ad4eb8aad2fd7a995e5b18180578d95)
 
 基线已经支持 URMA Dispatch + Combine。本轮改动集中在 Dispatch 如何发布数据、如何给首批 token 选传输路径，以及 AIV1 如何安排发送与接收，让 GMM1 更早拿到首块并持续拿到后续块。这里有两个粒度：**通信按最多 16 个 token 的 packet 发布，GMM1 按重排后的 routed block 消费，满块为 256 行。**

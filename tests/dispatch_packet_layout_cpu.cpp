@@ -7,21 +7,24 @@ namespace layout = deep_gemm::mega_moe::layout;
 
 static void check_layout(const layout::Workspace& workspace) {
     const auto& config = workspace.config;
-    const uint64_t row_bytes = config.hidden + config.num_input_sf_pairs * sizeof(int16_t);
-    assert(workspace.dispatch_commit_offset % 32 == 0);
-    assert(workspace.dispatch_commit_offset + 32 == workspace.dispatch_packet_bytes);
-    // Full and partial chunks use the same tail, including views of a larger root.
+    const uint32_t raw_bytes = config.hidden + config.num_input_sf_pairs * sizeof(int16_t);
+    const uint32_t encoded_bytes = layout::dispatch_token_bytes(config.hidden);
+    assert(workspace.dispatch_token_stride % 512 == 0);
+    assert(encoded_bytes <= workspace.dispatch_token_stride);
+    assert(workspace.dispatch_packet_bytes == 16 * workspace.dispatch_token_stride);
     for (uint32_t rows = 1; rows <= layout::kDispatchChunkRows; ++rows) {
-        assert(layout::kDispatchHeaderBytes + rows * row_bytes <= workspace.dispatch_commit_offset);
         for (uint32_t row = 0; row < rows; ++row) {
-            const uint64_t x_end = layout::kDispatchHeaderBytes + (row + 1) * uint64_t{config.hidden};
-            const uint64_t sf_end = layout::kDispatchHeaderBytes + rows * uint64_t{config.hidden} +
-                (row + 1) * uint64_t{config.num_input_sf_pairs} * sizeof(int16_t);
-            assert(x_end <= layout::kDispatchHeaderBytes + rows * uint64_t{config.hidden});
-            assert(sf_end <= workspace.dispatch_commit_offset);
+            const uint64_t token = row * uint64_t{workspace.dispatch_token_stride};
+            assert((workspace.dispatch_send.offset + token) % 512 == 0);
+            assert((workspace.dispatch_inbox.offset + token) % 512 == 0);
+            assert(token + encoded_bytes <= workspace.dispatch_packet_bytes);
+            for (uint32_t byte = 0; byte < raw_bytes; ++byte) {
+                const uint32_t offset = layout::dispatch_payload_offset(byte);
+                assert(offset < encoded_bytes && offset % 512 < 480);
+            }
         }
     }
-    // Packet slots cannot alias the next packet's payload or tail.
+    // Packet slots cannot alias the next packet's token slots.
     assert(workspace.dispatch_send.offset + workspace.dispatch_packet_count * workspace.dispatch_packet_bytes <=
            workspace.dispatch_inbox.offset);
     assert(workspace.dispatch_inbox.offset + workspace.dispatch_packet_count * workspace.dispatch_packet_bytes <=
@@ -43,10 +46,10 @@ static void check_compact_sources(const layout::Workspace& workspace) {
                 assert(packet < (source + 1) * workspace.dispatch_packets_per_source);
                 const uint32_t remaining = rows - chunk * layout::kDispatchChunkRows;
                 const uint32_t valid = remaining < layout::kDispatchChunkRows ? remaining : layout::kDispatchChunkRows;
-                const auto descriptor = layout::dispatch_descriptor(expert, chunk, valid);
-                assert(layout::dispatch_descriptor_rows(descriptor) == valid);
-                assert((descriptor & 0xffffu) == expert and descriptor >> 32 == chunk);
-                assert(layout::kDispatchHeaderBytes + valid * uint64_t{config.hidden + config.num_input_sf_pairs * 2} <= workspace.dispatch_commit_offset);
+                const uint64_t token = workspace.dispatch_inbox.offset + packet * workspace.dispatch_packet_bytes;
+                assert(token % 512 == 0);
+                assert(token + (valid - 1) * workspace.dispatch_token_stride +
+                       layout::dispatch_token_bytes(config.hidden) <= token + workspace.dispatch_packet_bytes);
             }
             prefix += chunks;
         }
@@ -79,7 +82,44 @@ static void check_metadata_owner_ranges(uint32_t ranks, uint32_t experts) {
     }
 }
 
+// Model individual 64-bit flag arrivals. A token must stay unavailable even
+// when the last unit arrives first or just one word still belongs to an old epoch.
+static void check_flags(uint32_t hidden) {
+    const uint32_t units = layout::dispatch_token_units(hidden);
+    const uint32_t raw_bytes = hidden + hidden / 64 * 2;
+    std::vector<uint8_t> raw(raw_bytes), wire(layout::dispatch_token_bytes(hidden), 0);
+    for (uint32_t i = 0; i < raw_bytes; ++i) {
+        raw[i] = (i * 17 + i / 251) & 255;
+        wire[layout::dispatch_payload_offset(i)] = raw[i];
+    }
+    for (uint32_t i = 0; i < raw_bytes; ++i)
+        assert(wire[layout::dispatch_payload_offset(i)] == raw[i]);
+    std::vector<uint64_t> flags(units * 4, 5);
+    const uint64_t epoch = (uint64_t{1} << 32) + 7; // Full epoch, not bank parity or low 32 bits.
+    assert(not layout::dispatch_flags_ready(flags.data(), units, epoch));
+    for (uint32_t i = flags.size(); i-- > 0;) {
+        assert(not layout::dispatch_flags_ready(flags.data(), units, epoch));
+        flags[i] = epoch;
+    }
+    assert(layout::dispatch_flags_ready(flags.data(), units, epoch));
+    for (uint32_t i = 0; i < flags.size(); ++i) {
+        flags[i] = epoch - 2; // Same bank, old generation.
+        assert(not layout::dispatch_flags_ready(flags.data(), units, epoch));
+        flags[i] = epoch;
+    }
+}
+
 int main() {
+    assert(layout::dispatch_token_units(5120) == 11);
+    assert(layout::dispatch_token_bytes(5120) == 5632);
+    assert(layout::dispatch_payload_offset(479) == 479);
+    assert(layout::dispatch_payload_offset(480) == 512);
+    assert(layout::dispatch_payload_offset(5119) == 5439);
+    assert(layout::dispatch_payload_offset(5120) == 5440); // SF starts after 320B X in unit 10.
+    assert(layout::dispatch_payload_offset(5279) == 5599);
+    // All supported hidden multiples, including padded scale tails.
+    for (uint32_t hidden : {512u, 1024u, 1536u, 5120u, 7168u, 8192u})
+        check_flags(hidden);
     // Local-expert-major bulk assignment covers every packet exactly once,
     // including later chunks of the two warm experts and zero/partial tails.
     for (uint32_t ranks : {8u, 16u, 32u, 64u}) {
@@ -153,7 +193,7 @@ int main() {
         { check_layout(*workspace); check_compact_sources(*workspace); }
     assert(root.dispatch_inbox.offset == view.dispatch_inbox.offset);
     assert(root.dispatch_packet_bytes == view.dispatch_packet_bytes);
-    assert(root.dispatch_commit_offset == view.dispatch_commit_offset);
+    assert(root.dispatch_token_stride == smaller_shape.dispatch_token_stride);
     assert(root.dispatch_packets_per_source == smaller_shape.dispatch_packets_per_source);
     assert(root.dispatch_inbox.offset == smaller_shape.dispatch_inbox.offset);
     assert(root.dispatch_source_packet_prefix.offset == smaller_shape.dispatch_source_packet_prefix.offset);
