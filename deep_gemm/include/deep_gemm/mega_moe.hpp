@@ -1944,6 +1944,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 const auto routes = kWorkspace.expert_token_topk_idx.get_ptr(buffer,
                     uint64_t{dispatch_expert} * kConfig.num_src_slots_per_expert + dispatch_row);
                 if (mte_prefix) {
+                    // Diagnose remote prefix publication without share-cache stores.
                     const auto packet = kWorkspace.dispatch_inbox.get_ptr(peer_base, remote_packet * kWorkspace.dispatch_packet_bytes);
                     const auto x = reinterpret_cast<__gm__ float8_e4m3_t*>(packet + layout::kDispatchHeaderBytes);
                     const auto sf = reinterpret_cast<__gm__ int16_t*>(packet + layout::kDispatchHeaderBytes + uint64_t{count} * kConfig.hidden);
@@ -1956,7 +1957,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     }
                     asc_sync_data_barrier(DSB_UB);
                     copy_ub_to_gm(packet, ub_mte_control[0].template ptr<uint8_t>(),
-                                  1, layout::kDispatchHeaderBytes, layout::kDispatchHeaderBytes, kWriteThroughShare);
+                                  1, layout::kDispatchHeaderBytes, layout::kDispatchHeaderBytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
                     for (uint32_t first = 0; first < count; first += mte_rows_per_wave) {
                         const uint32_t rows = min(mte_rows_per_wave, count - first);
                         for (uint32_t slot = 0; slot < rows; ++slot) {
@@ -1974,9 +1975,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                             notify<PIPE_MTE2, PIPE_S>(kDispatchTokenFull);
                             wait<PIPE_MTE2, PIPE_S>(kDispatchTokenFull);
                             copy_ub_to_gm(x + uint64_t{row} * kConfig.hidden, token_ub,
-                                          1, kConfig.hidden, kConfig.hidden, kWriteThroughShare);
+                                          1, kConfig.hidden, kConfig.hidden, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
                             copy_ub_to_gm(sf + uint64_t{row} * kConfig.num_input_sf_pairs, sf_ub,
-                                          1, kConfig.num_input_sf_pairs, kConfig.num_input_sf_pairs * sizeof(int16_t), kWriteThroughShare);
+                                          1, kConfig.num_input_sf_pairs, kConfig.num_input_sf_pairs * sizeof(int16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
                         }
                         // H=5120 fits the whole 16-token chunk. Larger H uses bounded
                         // waves and must drain before reusing a token's UB slot.
@@ -1995,7 +1996,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     asc_sync_pipe(PIPE_MTE3);
                     wait_for_stores();
                     copy_ub_to_gm(commit, ub_mte_control[1].template ptr<uint8_t>(),
-                                  1, 32, 32, kWriteThroughShare);
+                                  1, 32, 32, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
                     wait_for_stores();
                     notify<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
                     if constexpr (kTimer)
