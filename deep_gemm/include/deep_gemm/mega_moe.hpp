@@ -97,6 +97,7 @@ constexpr uint32_t kNumCommRowsPerStep = 2;
 constexpr uint32_t kNumPushStages = 32, kNumPushStagesWithEarlyReduce = 3;
 constexpr PipeEvent<PIPE_MTE2, PIPE_MTE3> kPullFull{0};
 constexpr PipeEvent<PIPE_MTE3, PIPE_MTE2> kPullEmpty{0};
+constexpr PipeEvent<PIPE_S, PIPE_MTE2> kDispatchInboxAcquired{0};
 // Peer-offset loads consumed by Scalar
 constexpr PipeEvent<PIPE_MTE2, PIPE_S> kPeerOffsetsFull{0};
 
@@ -1766,6 +1767,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     scale_input = reinterpret_cast<__gm__ int16_t*>(inbox_packet + layout::kDispatchHeaderBytes + uint64_t{inbox_rows} * kConfig.hidden) +
                         uint64_t{row} * kConfig.num_input_sf_pairs;
                 }
+            }
+            if (inbox_input) {
+                // Order payload DMA after the scalar packet-commit acquisition.
+                notify<PIPE_S, PIPE_MTE2>(kDispatchInboxAcquired);
+                wait<PIPE_S, PIPE_MTE2>(kDispatchInboxAcquired);
             }
             copy_gm_to_ub(ub_pull_token[stage_idx],
                           token_input,
