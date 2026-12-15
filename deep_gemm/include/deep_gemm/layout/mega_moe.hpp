@@ -117,6 +117,17 @@ constexpr uint32_t return_batch_width(uint32_t num_tokens) {
     return num_tokens >= 128 && num_tokens <= 512 ? kReturnBatch : 1u;
 }
 
+// Linear write-receive rows are grouped only within one source and M-block.
+__aicore__ constexpr uint32_t dispatch_return_rows(uint32_t row, uint32_t source_begin,
+                                                  uint32_t source_end, uint32_t block_begin,
+                                                  uint32_t block_rows) {
+    const uint32_t begin = source_begin > block_begin ? source_begin : block_begin;
+    const uint32_t end = source_end < block_begin + block_rows ? source_end : block_begin + block_rows;
+    if ((row - begin) % kReturnBatch != 0)
+        return 0;
+    return end - row < kReturnBatch ? end - row : kReturnBatch;
+}
+
 template <uint32_t Width>
 __aicore__ constexpr uint32_t return_batch_rows(uint32_t offset, uint32_t remaining) {
     return offset % Width ? 0 : (remaining < Width ? remaining : Width);
@@ -451,6 +462,18 @@ public:
     // One immutable directory bank per live metadata epoch. Root-sized across views.
     Buffer<uint32_t> dispatch_inbox_packet_prefix{
         dispatch_next_offset, dispatch_urma_write ? 2u * dispatch_storage.experts : 0u, dispatch_urma_write ? kL2SectorBytes : 1};
+    // V0 packed write Dispatch derives packet and return offsets from raw counts.
+    // Root-sized storage keeps addresses invariant across active buffer views.
+    Buffer<uint32_t> dispatch_expert_rows{
+        dispatch_next_offset, dispatch_urma_write ? dispatch_storage.experts / config.num_ranks : 0u, kL2SectorBytes};
+    Buffer<uint32_t> dispatch_return_base{
+        dispatch_next_offset, dispatch_urma_write ? 2u * config.num_ranks : 0u, kL2SectorBytes};
+    Buffer<uint64_t> dispatch_return_epoch{
+        dispatch_next_offset, dispatch_urma_write ? 2u * config.num_ranks : 0u, kL2SectorBytes};
+    // High word: weight bits. Low word: arrival flag only, no source token/return row.
+    Buffer<uint64_t> dispatch_weights{
+        dispatch_next_offset, dispatch_urma_write ? 2ull * dispatch_storage.experts * dispatch_storage.capacity : 0ull,
+        kNumBufferAlignmentBytes};
     Buffer<uint8_t> dispatch_send{
         dispatch_next_offset, dispatch_packet_count * dispatch_packet_bytes, dispatch_urma_write ? kNumBufferAlignmentBytes : 1};
     Buffer<uint8_t> dispatch_inbox{
@@ -458,6 +481,13 @@ public:
 
     const uint64_t num_aligned_bytes = aligned(
         next_offset > dispatch_next_offset ? next_offset : dispatch_next_offset, 2 * 1024 * 1024);
+
+    constexpr __aicore__ uint64_t dispatch_weight_idx(uint64_t bank, uint32_t source,
+                                                     uint32_t expert, uint32_t slot) const {
+        return (bank * dispatch_storage.experts +
+                uint64_t{source} * (dispatch_storage.experts / config.num_ranks) + expert) *
+                   dispatch_storage.capacity + slot;
+    }
 
     constexpr __aicore__ Workspace(Config config, uint32_t num_max_progress_blocks = 0,
                                    bool dispatch_urma_write = false, DispatchStorage storage = {}):

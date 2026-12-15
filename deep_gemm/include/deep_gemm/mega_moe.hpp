@@ -1378,6 +1378,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     constexpr bool kHasSharedExperts = kConfig.num_shared_experts > 0;
     constexpr bool kPrioritizeFirstPull = kWorkspace.dispatch_urma_write and kLowLatency and
                                           kConfig.pod_union_sync == layout::PodUnionSync::kOff;
+    constexpr bool kCountMetadata = kPrioritizeFirstPull and kPackedCombine;
     constexpr uint32_t num_first_wave_blocks = ceil_div(kNumAICores, kConfig.get_num_linear1_n_blocks());
 
     constexpr uint32_t kNumOutputSFPairs = 2;
@@ -1547,6 +1548,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         uint32_t stage_idx = 0;
         uint32_t m_idx_in_block;
         uint32_t valid_m;
+        uint32_t expert_m_begin = 0;
         sched::ExpertCursor<kWorkspace, kLowLatency> expert;
 
         DispatchDestination dst;
@@ -1578,8 +1580,122 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         pull.src_m_idx = next;
     };
 
+    // Inbox offsets and return rows are derived from raw source/expert counts.
+    const auto advance_count_dispatch = [&]() __aicore__ {
+        if constexpr (kCountMetadata) {
+            if (pull.m_idx_in_block == core_idx) {
+                if (pull.pool_block_idx >= kConfig.get_num_ring_blocks() and
+                    not comm::is_block_ready<kWorkspace>(buffer, layout::kLinear1Ready,
+                        num_shared_m_blocks + pull.pool_block_idx - kConfig.get_num_ring_blocks(),
+                        kConfig.get_num_linear1_n_blocks()))
+                    return;
+                pull.valid_m = pull.expert.advance_to(buffer, pull.pool_block_idx, &pull.expert_m_begin, not metadata_ready);
+                if (pull.valid_m == 0)
+                    return;
+                pull.src_rank_idx = 0;
+                pull.src_prefix = 0;
+            }
+            constexpr uint32_t kLocalExperts = kConfig.num_experts / kConfig.num_ranks;
+            for (uint32_t step = 0; step < ceil_div(BLOCK_M, kNumAICores) and pull.m_idx_in_block < pull.valid_m; ++step) {
+                const uint32_t row = pull.expert_m_begin + pull.m_idx_in_block;
+                uint32_t source_rows;
+                while (true) {
+                    source_rows = asc_load_dev(kWorkspace.expert_recv_stats.get_ptr(buffer,
+                        pull.src_rank_idx * kLocalExperts + pull.expert.local_expert_idx));
+                    if (row < pull.src_prefix + source_rows)
+                        break;
+                    pull.src_prefix += source_rows;
+                    ++pull.src_rank_idx;
+                }
+                const uint32_t source = pull.src_rank_idx;
+                const uint32_t slot = row - pull.src_prefix;
+                uint32_t row_prefix = 0, packet_prefix = 0;
+                for (uint32_t e = 0; e < pull.expert.local_expert_idx; ++e) {
+                    const uint32_t count = asc_load_dev(kWorkspace.expert_recv_stats.get_ptr(buffer, source * kLocalExperts + e));
+                    row_prefix += count;
+                    packet_prefix += layout::dispatch_chunk_count(count);
+                }
+                const uint64_t packet = uint64_t{source} * kWorkspace.dispatch_packets_per_source +
+                    packet_prefix + slot / layout::kDispatchChunkRows;
+                const auto token = kWorkspace.dispatch_inbox.get_ptr(buffer, packet * kWorkspace.dispatch_packet_bytes +
+                    uint64_t{slot % layout::kDispatchChunkRows} * kWorkspace.dispatch_token_stride);
+                const uint32_t stage = pull.stage_idx;
+                wait<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage);
+                copy_gm_to_ub(ub_ptr<uint8_t>(1, kConfig.hidden, ub_pull_token[stage].addr),
+                    token + layout::kDispatchPayloadBytes, layout::dispatch_token_units(kConfig.hidden),
+                    layout::kDispatchFlagBytes, layout::kDispatchUnitBytes, layout::kDispatchFlagBytes,
+                    asc_load_l2_cache_mode::NOTALLOC_DROP);
+                notify<PIPE_MTE2, PIPE_S>(kDispatchTokenFull);
+                wait<PIPE_MTE2, PIPE_S>(kDispatchTokenFull);
+                asc_sync_data_barrier(DSB_UB);
+                if (not layout::dispatch_flags_ready(ub_pull_token[stage].template ptr<uint64_t>(),
+                                                    layout::dispatch_token_units(kConfig.hidden), current_epoch)) {
+                    notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage);
+                    return;
+                }
+                asc_sync_data_barrier(DSB_DDR);
+                const auto weight_ptr = kWorkspace.dispatch_weights.get_ptr(buffer,
+                    kWorkspace.dispatch_weight_idx(active_bank, source, pull.expert.local_expert_idx, slot));
+                uint64_t weight;
+                const auto trace = timer.begin(AIV_DISPATCH_WAIT);
+                comm::wait_until([&]() __aicore__ {
+                    weight = asc_load_dev(weight_ptr);
+                    return (weight & layout::kRecordArrivalBit) != 0;
+                }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+                timer.finish(AIV_DISPATCH_WAIT, trace);
+                timer.annotate(AIV_DISPATCH_WAIT, trace, pull.pool_block_idx);
+                asc_store_dev(weight_ptr, uint64_t{0});
+                if constexpr (kTimer) {
+                    if (dispatch_rows == 0)
+                        dispatch_start = asc_get_system_cycle();
+                    ++dispatch_rows;
+                }
+                decode_dispatch_token<kConfig.hidden>(ub_pull_token[stage], ub_pull_sf[stage], token);
+                notify<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage);
+                wait<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage);
+                const uint64_t ring_row = kConfig.get_ring_m_idx(pull.pool_block_idx) + pull.m_idx_in_block;
+                copy_ub_to_gm(kWorkspace.routed.l1_acts.data.get_ptr(buffer, ring_row * kConfig.hidden),
+                    ub_pull_token[stage].ptr(), 1, kConfig.hidden, kConfig.hidden, kWriteThroughShare);
+                constexpr uint32_t sf_bytes = kConfig.num_input_sf_pairs * sizeof(int16_t);
+                copy_ub_to_gm(kWorkspace.routed.l1_acts.sf.get_ptr(buffer, ring_row * kConfig.num_input_sf_pairs),
+                    ub_pull_sf[stage].ptr(), 1, kConfig.num_input_sf_pairs, sf_bytes, kWriteThroughShare);
+                notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage);
+                const uint64_t logical_row = uint64_t{pull.pool_block_idx} * BLOCK_M + pull.m_idx_in_block;
+                const uint32_t return_row = asc_load_dev(kWorkspace.dispatch_return_base.get_ptr(buffer,
+                    active_bank * kConfig.num_ranks + source)) + row_prefix + slot;
+                const uint32_t send_rows = layout::dispatch_return_rows(row, pull.src_prefix,
+                    pull.src_prefix + source_rows, pull.expert_m_begin, pull.valid_m);
+                asc_store_dev(kWorkspace.routed.topk_weights.template get_ptr<uint32_t>(buffer, logical_row),
+                    static_cast<uint32_t>(weight >> 32));
+                asc_store_dev(kWorkspace.routed.src_metadata.get_ptr(buffer, logical_row),
+                    return_row | layout::kGroupedRows | (send_rows << layout::kReturnRowBits) | (source << 24));
+                pull.stage_idx = (stage + 1) % kNumPullStages;
+                pull.m_idx_in_block += kNumAICores;
+            }
+            if (pull.m_idx_in_block >= pull.valid_m) {
+                const auto trace = timer.begin(AIV_DISPATCH_SYNC);
+                publish_block_progress(layout::kDispatched, num_shared_m_blocks + pull.pool_block_idx);
+                timer.finish(AIV_DISPATCH_SYNC, trace);
+                timer.annotate(AIV_DISPATCH_SYNC, trace, pull.pool_block_idx);
+                if constexpr (kTimer) {
+                    if (dispatch_rows != 0) {
+                        wait_for_stores();
+                        timer.complete(AIV_DISPATCH_BLOCK, dispatch_start, pull.pool_block_idx, dispatch_rows);
+                        dispatch_rows = 0;
+                    }
+                }
+                ++pull.pool_block_idx;
+                pull.m_idx_in_block = core_idx;
+            }
+        }
+    };
+
     // Burst the initial routed pull in low-latency mode
     const auto advance_dispatch_pull = [&]() __aicore__ {
+        if constexpr (kCountMetadata) {
+            advance_count_dispatch();
+            return;
+        }
         if (pull.m_idx_in_block == core_idx) {
             // Reuse input rows after all Linear1 N-blocks finish
             if (pull.pool_block_idx >= kConfig.get_num_ring_blocks() and

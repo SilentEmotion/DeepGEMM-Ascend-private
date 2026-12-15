@@ -55,7 +55,13 @@ struct ExpertCursor {
                 last_src_rank = first_src_rank + kGroupRanks - 1;
                 src_m_begin = first_src_rank ? asc_load_dev(src_m_end_ptr + first_src_rank - 1) & layout::kCountValueMask : 0;
             }
-            num_expert_tokens = (asc_load_dev(src_m_end_ptr + last_src_rank) & layout::kCountValueMask) - src_m_begin;
+#if DEEP_GEMM_PACKED_COMBINE
+            if constexpr (kWorkspace.dispatch_urma_write and kLowLatency and
+                          kConfig.pod_union_sync == layout::PodUnionSync::kOff) {
+                num_expert_tokens = asc_load_dev(kWorkspace.dispatch_expert_rows.get_ptr(buffer, local_expert_idx));
+            } else
+#endif
+                num_expert_tokens = (asc_load_dev(src_m_end_ptr + last_src_rank) & layout::kCountValueMask) - src_m_begin;
             num_expert_m_blocks = kConfig.template get_routed_m_blocks<kLowLatency>(num_expert_tokens);
             pool_block_end += num_expert_m_blocks;
         }

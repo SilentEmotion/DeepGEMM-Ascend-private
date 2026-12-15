@@ -1,0 +1,88 @@
+#include <deep_gemm/layout/mega_moe.hpp>
+#include <deep_gemm/comm/combine_qp_layout.hpp>
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <numeric>
+#include <vector>
+
+namespace l = deep_gemm::mega_moe::layout;
+namespace u = deep_gemm::urma;
+
+static void check(uint32_t ranks, uint32_t tokens, uint32_t seed) {
+    constexpr uint32_t experts = 384, topk = 6;
+    const uint32_t local = experts / ranks;
+    std::vector<std::vector<uint32_t>> counts(ranks, std::vector<uint32_t>(experts));
+    for (uint32_t source = 0; source < ranks; ++source)
+        for (uint32_t token = 0; token < tokens; ++token)
+            for (uint32_t k = 0; k < topk; ++k) {
+                const uint32_t expert = seed == 0 ? (token * topk + k) % experts :
+                    seed == 1 ? k : (token * 17 + k * 53 + source * 7) % experts;
+                ++counts[source][expert];
+            }
+    const l::Workspace workspace{{ranks, experts, 1, tokens, topk, 5120, 2304}, 0, true};
+    for (uint32_t destination = 0; destination < ranks; ++destination) {
+        for (uint32_t e = 0; e < local; ++e) {
+            const uint32_t global = destination * local + e;
+            std::vector<uint32_t> prefix(ranks + 1);
+            for (uint32_t source = 0; source < ranks; ++source)
+                prefix[source + 1] = prefix[source] + counts[source][global];
+            const uint32_t blocks = (prefix.back() + 255) / 256;
+            std::vector<uint32_t> seen(prefix.back());
+            for (uint32_t block = 0; block < blocks; ++block) {
+                const auto range = l::get_expert_block_rows(prefix.back(), blocks, block);
+                std::vector<uint32_t> lengths(range.end - range.begin);
+                for (uint32_t core = 0; core < 32; ++core) {
+                    uint32_t source = 0;
+                    for (uint32_t row = range.begin + core; row < range.end; row += 32) {
+                        while (row >= prefix[source + 1]) ++source;
+                        const uint32_t slot = row - prefix[source];
+                        assert(slot < counts[source][global]);
+                        ++seen[row];
+                        uint32_t row_prefix = 0, packet_prefix = 0;
+                        for (uint32_t earlier = 0; earlier < e; ++earlier) {
+                            const uint32_t n = counts[source][destination * local + earlier];
+                            row_prefix += n;
+                            packet_prefix += l::dispatch_chunk_count(n);
+                        }
+                        const uint32_t base = std::accumulate(counts[source].begin(), counts[source].begin() + destination * local, 0u);
+                        const uint32_t expected_return = std::accumulate(counts[source].begin(), counts[source].begin() + global, 0u) + slot;
+                        assert(base + row_prefix + slot == expected_return);
+                        assert(expected_return < tokens * topk);
+                        const uint64_t packet = source * workspace.dispatch_packets_per_source + packet_prefix + slot / 16;
+                        assert(packet < (source + 1) * workspace.dispatch_packets_per_source);
+                        for (uint32_t bank = 0; bank < 2; ++bank) {
+                            const auto index = workspace.dispatch_weight_idx(bank, source, e, slot);
+                            assert(index < 2ull * experts * tokens);
+                            if (bank == 0)
+                                assert(index + experts * tokens == workspace.dispatch_weight_idx(1, source, e, slot));
+                        }
+                        lengths[row - range.begin] = l::dispatch_return_rows(row, prefix[source], prefix[source + 1], range.begin, range.end - range.begin);
+                    }
+                }
+                std::vector<uint32_t> returned(lengths.size());
+                for (uint32_t core = 0; core < 32; ++core) {
+                    uint32_t steps = 0;
+                    for (uint32_t row = u::first_push_row<4>(0, core); row < lengths.size();) {
+                        assert(++steps <= 256);
+                        const uint32_t n = lengths[row];
+                        for (uint32_t j = 0; j < n; ++j) {
+                            assert(row + j < returned.size());
+                            ++returned[row + j];
+                        }
+                        row = u::next_push_row<4>(row, n ? n : 1);
+                    }
+                }
+                assert(std::all_of(returned.begin(), returned.end(), [](uint32_t n) { return n == 1; }));
+            }
+            assert(std::all_of(seen.begin(), seen.end(), [](uint32_t n) { return n == 1; }));
+        }
+    }
+}
+
+int main() {
+    for (uint32_t ranks : {8u, 16u, 32u, 64u})
+        for (uint32_t tokens : {1u, 15u, 16u, 17u, 128u, 255u, 256u, 512u})
+            for (uint32_t seed = 0; seed < 3; ++seed)
+                check(ranks, tokens, seed);
+}
