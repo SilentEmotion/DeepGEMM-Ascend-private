@@ -73,6 +73,20 @@ struct DispatchDestination {
     }
 };
 
+struct DispatchRecvRange { uint32_t begin, end; };
+__aicore__ constexpr DispatchRecvRange dispatch_recv_range(uint32_t rows, uint32_t core, uint32_t cores) {
+    const uint32_t width = (rows + cores - 1) / cores;
+    const uint32_t begin = core * width < rows ? core * width : rows;
+    const uint32_t end = (core + 1) * width < rows ? (core + 1) * width : rows;
+    return {begin, end};
+}
+
+__aicore__ constexpr bool dispatch_inbox_pair_room(uint32_t remaining, uint32_t peer_remaining,
+                                                 uint32_t slot, uint32_t chunk_rows,
+                                                 uint32_t stage, uint32_t stages) {
+    return remaining >= 2 && peer_remaining >= 2 && slot % chunk_rows + 1 < chunk_rows && stage + 1 < stages;
+}
+
 // Shared with the CPU test. The next logical row must belong to this same
 // peer and to the same M tile; the caller must separately check arrival.
 __aicore__ constexpr bool dispatch_pair_room(uint32_t row, uint32_t valid_m, uint32_t row_stride,

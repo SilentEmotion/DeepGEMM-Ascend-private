@@ -7,8 +7,9 @@ namespace deep_gemm::mega_moe {
 
 // Copy one contiguous part of the raw [X, SF] stream into/out of the 480B
 // payload lanes. The first and last fragments may be shorter than one lane.
-template <uint32_t kOffset, uint32_t kBytes, bool kEncode>
-__aicore__ inline void copy_dispatch_payload(ub_ptr<uint8_t> local, __gm__ uint8_t* global) {
+template <uint32_t kOffset, uint32_t kBytes, bool kEncode, uint32_t kBatch = 1>
+__aicore__ inline void copy_dispatch_payload(ub_ptr<uint8_t> local, __gm__ uint8_t* global,
+                                                   uint32_t local_batch_stride = 0, uint64_t global_batch_stride = 0) {
     constexpr uint32_t kPayload = layout::kDispatchPayloadBytes;
     constexpr uint32_t kHeadRoom = kOffset % kPayload ? kPayload - kOffset % kPayload : 0;
     constexpr uint32_t kHead = kBytes < kHeadRoom ? kBytes : kHeadRoom;
@@ -22,9 +23,9 @@ __aicore__ inline void copy_dispatch_payload(ub_ptr<uint8_t> local, __gm__ uint8
                           rows, bytes, bytes, layout::kDispatchUnitBytes,
                           asc_load_l2_cache_mode::NOTALLOC_KEEP, padding, true);
         } else {
-            copy_gm_to_ub(ub_ptr<uint8_t>(1, bytes, local.addr + offset), global + encoded,
+            copy_gm_to_ub<kBatch>(ub_ptr<uint8_t>(1, bytes, local.addr + offset), global + encoded,
                           rows, bytes, layout::kDispatchUnitBytes, aligned(bytes, uint32_t{32}),
-                          asc_load_l2_cache_mode::NOTALLOC_DROP, padding, true);
+                          asc_load_l2_cache_mode::NOTALLOC_DROP, padding, true, local_batch_stride, global_batch_stride);
         }
     };
     if constexpr (kHead != 0)
@@ -66,6 +67,16 @@ __aicore__ inline void decode_dispatch_token(ub_ptr<float8_e4m3_t> x, ub_ptr<int
     copy_dispatch_payload<0, kHidden, false>(ub_ptr<uint8_t>(1, kHidden, x.addr), encoded);
     copy_dispatch_payload<kHidden, kHidden / MX_SF_DIVISOR * sizeof(int16_t), false>(
         ub_ptr<uint8_t>(1, sf.size_per_stage(), sf.addr), encoded);
+}
+
+// Two contiguous inbox tokens into adjacent existing pull slots.
+template <uint32_t kHidden>
+__aicore__ inline void decode_dispatch_token_pair(ub_ptr<float8_e4m3_t> x, ub_ptr<int16_t> sf,
+                                                __gm__ uint8_t* encoded, uint64_t token_stride) {
+    copy_dispatch_payload<0, kHidden, false, 2>(ub_ptr<uint8_t>(1, kHidden, x.addr), encoded,
+                                               x.size_per_stage(), token_stride);
+    copy_dispatch_payload<kHidden, kHidden / MX_SF_DIVISOR * sizeof(int16_t), false, 2>(
+        ub_ptr<uint8_t>(1, sf.size_per_stage(), sf.addr), encoded, sf.size_per_stage(), token_stride);
 }
 
 } // namespace deep_gemm::mega_moe

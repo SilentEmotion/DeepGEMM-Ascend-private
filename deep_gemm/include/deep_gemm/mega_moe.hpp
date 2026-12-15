@@ -1550,6 +1550,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         sched::ExpertCursor<kWorkspace, kLowLatency> expert;
 
         DispatchDestination dst;
+        bool contiguous = false;
 
         // Permute the concatenated source rows without changing their counts
         uint32_t src_m_stride = 1;
@@ -1588,6 +1589,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                                                         kConfig.get_num_linear1_n_blocks()))
                 return;
 
+            pull.contiguous = false;
             uint32_t expert_m_begin;
             pull.valid_m = pull.expert.advance_to(buffer, pull.pool_block_idx, &expert_m_begin, not metadata_ready);
             if (pull.valid_m == 0)
@@ -1633,6 +1635,21 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 if (pull.src_rank_idx != pull.src_first_rank and
                     pull.src_m_idx + pull.src_prefix < pull.src_m_end[pull.src_rank_idx - 1])
                     pull.src_rank_idx = pull.src_first_rank;
+                // A whole expert in one M-block already has packed source-order
+                // destinations. Visit contiguous row ranges without changing that layout.
+                if constexpr (kWorkspace.dispatch_urma_write && kPackedCombine && kLowLatency &&
+                              !kConfig.pod_union_phases && !kConfig.pod_union_fixed_m) {
+                    if (pull.expert.num_expert_m_blocks == 1) {
+                        pull.contiguous = true;
+                        pull.dst.init(0, pull.valid_m, 0, pull.src_count, 1);
+                        const auto range = dispatch_recv_range(pull.valid_m, core_idx, kNumAICores);
+                        pull.m_idx_in_block = range.begin;
+                        pull.valid_m = range.end;
+                        pull.src_m_stride = pull.src_m_step = 1;
+                        pull.src_m_idx = range.begin;
+                        pull.src_rank_idx = pull.src_first_rank;
+                    }
+                }
             }
         }
 
@@ -1652,6 +1669,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 ? pull.dst.slot(dst, peer_begin, peer_end, pull.src_count, pull.src_m_stride, &peer_dst)
                 : first_src - peer_begin;
             bool inbox_input = false;
+            uint32_t inbox_rows = 1;
             __gm__ uint8_t* inbox_token = nullptr;
 #if DEEP_GEMM_COMBINE_URMA
             if constexpr (kWorkspace.dispatch_urma_write) {
@@ -1667,24 +1685,31 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     // Each aligned 512B unit releases only its own 480B payload.
                     // Do not consume metadata or advance the source cursor until
                     // ALL words of ALL token flags belong to this epoch.
-                    wait<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx);
+                    if (pull.contiguous && kConfig.num_input_sf_pairs * sizeof(int16_t) % kNumUBAlignmentBytes == 0 &&
+                        kWorkspace.dispatch_token_stride == layout::dispatch_token_bytes(kConfig.hidden) &&
+                        dispatch_inbox_pair_room(pull.valid_m - pull.m_idx_in_block, peer_end - first_src,
+                                                 src_slot_idx, layout::kDispatchChunkRows, stage_idx, kNumPullStages))
+                        inbox_rows = 2;
+                    for (uint32_t row = 0; row < inbox_rows; ++row)
+                        wait<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx + row);
                     copy_gm_to_ub(ub_ptr<uint8_t>(1, kConfig.hidden, ub_pull_token[stage_idx].addr),
-                                  inbox_token + layout::kDispatchPayloadBytes, layout::dispatch_token_units(kConfig.hidden),
+                                  inbox_token + layout::kDispatchPayloadBytes, inbox_rows * layout::dispatch_token_units(kConfig.hidden),
                                   layout::kDispatchFlagBytes, layout::kDispatchUnitBytes, layout::kDispatchFlagBytes,
                                   asc_load_l2_cache_mode::NOTALLOC_DROP);
                     notify<PIPE_MTE2, PIPE_S>(kDispatchTokenFull);
                     wait<PIPE_MTE2, PIPE_S>(kDispatchTokenFull);
                     asc_sync_data_barrier(DSB_UB);
                     if (not layout::dispatch_flags_ready(ub_pull_token[stage_idx].template ptr<uint64_t>(),
-                                                         layout::dispatch_token_units(kConfig.hidden), current_epoch)) {
-                        notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx);
+                                                         inbox_rows * layout::dispatch_token_units(kConfig.hidden), current_epoch)) {
+                        for (uint32_t row = 0; row < inbox_rows; ++row)
+                            notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx + row);
                         return;
                     }
                     asc_sync_data_barrier(DSB_DDR);
                 }
             }
 #endif
-            pull.m_idx_in_block += kNumAICores;
+            pull.m_idx_in_block += pull.contiguous ? 1u : kNumAICores;
             const auto source_token = [&](uint64_t metadata) __aicore__ {
 #if DEEP_GEMM_COMBINE_URMA
                 if (static_cast<uint32_t>(metadata) & layout::kCompactRoute)
@@ -1717,6 +1742,30 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 timer.annotate(AIV_DISPATCH_WAIT, trace, pull.pool_block_idx);
                 asc_store_dev(metadata_ptr, uint64_t{0});
                 token_metadata &= ~uint64_t{layout::kRecordArrivalBit};
+
+                if (inbox_rows == 2) {
+                    // The flag batch released both tokens. Metadata has its own
+                    // arrival protocol and must be observed before consuming row 2.
+                    const auto second_ptr = kWorkspace.fast_src_metadata.get_ptr(buffer,
+                        meta_bank_offset + kConfig.get_src_metadata_idx(pull.expert.local_expert_idx, src_rank_idx,
+                                                                        src_slot_idx + 1, layout::kNumFastSrcSlotsPerExpert));
+                    const auto second_trace = timer.begin(AIV_DISPATCH_WAIT);
+                    comm::wait_until([&]() __aicore__ {
+                        if (((second_metadata = asc_load_dev(second_ptr)) & layout::kRecordArrivalBit) != 0)
+                            return true;
+                        comm::backoff();
+                        return false;
+                    }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+                    timer.finish(AIV_DISPATCH_WAIT, second_trace);
+                    timer.annotate(AIV_DISPATCH_WAIT, second_trace, pull.pool_block_idx);
+                    asc_store_dev(second_ptr, uint64_t{0});
+                    second_metadata &= ~uint64_t{layout::kRecordArrivalBit};
+                    src_token_stride = 1;
+                    dst2 = dst + 1;
+                    consume_src_row();
+                    ++pull.m_idx_in_block;
+                    ++step_idx;
+                }
 
                 // 首波只探一次下一行，不轮询；两行分别占用已有的相邻 UB 槽。
                 // scale 行有 padding 的形状不能用下面的紧排 DMA。
@@ -1765,7 +1814,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 dispatch_pairs += rows == 2;
             }
             if (inbox_input) {
-                decode_dispatch_token<kConfig.hidden>(ub_pull_token[stage_idx], ub_pull_sf[stage_idx], inbox_token);
+                if (rows == 2)
+                    decode_dispatch_token_pair<kConfig.hidden>(ub_pull_token[stage_idx], ub_pull_sf[stage_idx],
+                                                              inbox_token, kWorkspace.dispatch_token_stride);
+                else
+                    decode_dispatch_token<kConfig.hidden>(ub_pull_token[stage_idx], ub_pull_sf[stage_idx], inbox_token);
             } else {
                 const auto token_input = kWorkspace.input.acts.data.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.hidden);
                 const auto scale_input = kWorkspace.input.acts.sf.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.num_input_sf_pairs);
