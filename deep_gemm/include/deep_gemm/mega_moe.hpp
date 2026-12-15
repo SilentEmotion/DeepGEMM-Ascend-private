@@ -1559,6 +1559,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         uint32_t src_m_idx = 0;
         uint32_t src_rank_idx = 0;
         uint32_t src_first_rank = 0, src_prefix = 0, src_count = 0;
+        uint32_t return_source = ~uint32_t{0}, return_base = 0;
     };
     DispatchPullState pull{.m_idx_in_block = core_idx, .expert = {.rank_idx = rank_idx}};
     // Spans can cross scheduler turns. Only the final store of the unit needs a fence.
@@ -1609,6 +1610,15 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 }
                 const uint32_t source = pull.src_rank_idx;
                 const uint32_t slot = row - pull.src_prefix;
+                if (pull.return_source != source) {
+                    if (asc_load_dev(kWorkspace.dispatch_return_epoch.get_ptr(buffer,
+                            active_bank * kConfig.num_ranks + source)) != current_epoch)
+                        return;
+                    asc_sync_data_barrier(DSB_DDR);
+                    pull.return_base = asc_load_dev(kWorkspace.dispatch_return_base.get_ptr(buffer,
+                        active_bank * kConfig.num_ranks + source));
+                    pull.return_source = source;
+                }
                 uint32_t row_prefix = 0, packet_prefix = 0;
                 for (uint32_t e = 0; e < pull.expert.local_expert_idx; ++e) {
                     const uint32_t count = asc_load_dev(kWorkspace.expert_recv_stats.get_ptr(buffer, source * kLocalExperts + e));
@@ -1661,8 +1671,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     ub_pull_sf[stage].ptr(), 1, kConfig.num_input_sf_pairs, sf_bytes, kWriteThroughShare);
                 notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage);
                 const uint64_t logical_row = uint64_t{pull.pool_block_idx} * BLOCK_M + pull.m_idx_in_block;
-                const uint32_t return_row = asc_load_dev(kWorkspace.dispatch_return_base.get_ptr(buffer,
-                    active_bank * kConfig.num_ranks + source)) + row_prefix + slot;
+                const uint32_t return_row = pull.return_base + row_prefix + slot;
                 const uint32_t send_rows = layout::dispatch_return_rows(row, pull.src_prefix,
                     pull.src_prefix + source_rows, pull.expert_m_begin, pull.valid_m);
                 asc_store_dev(kWorkspace.routed.topk_weights.template get_ptr<uint32_t>(buffer, logical_row),

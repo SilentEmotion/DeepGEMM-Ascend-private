@@ -164,8 +164,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
     alignas(32) __ubuf__ uint64_t ub_meta_bank[4];
     if constexpr (kLowLatency) {
         if (thread_idx == 0) {
-            ub_meta_bank[1] = asc_ldcg(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1ull;
-            ub_meta_bank[0] = ub_meta_bank[1] & 1ull;
+            ub_meta_bank[0] = (asc_ldcg(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1ull) & 1ull;
         }
         asc_syncthreads();
     }
@@ -300,12 +299,15 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         };
         if constexpr (kLowLatency)
             send_counts();
-        // Each warp sends one expert at a time
+        // Keep the count warp available for incoming counts while other warps
+        // ship weights. Count reduction is independent of outgoing weight records.
         constexpr uint32_t kNumWarps = layout::kNumDispatchThreads / kNumThreadsPerWarp;
+        constexpr uint32_t kFirstWeightWarp = kCountMetadata ? 1u : 0u;
         const uint32_t lane_idx = thread_idx % kNumThreadsPerWarp;
 
-        for (uint32_t expert_idx = expert_begin + thread_idx / kNumThreadsPerWarp;
-             expert_idx < expert_end; expert_idx += kNumWarps) {
+        for (uint32_t expert_idx = expert_begin + thread_idx / kNumThreadsPerWarp - kFirstWeightWarp;
+             thread_idx >= kFirstWeightWarp * kNumThreadsPerWarp and expert_idx < expert_end;
+             expert_idx += kNumWarps - kFirstWeightWarp) {
             const uint32_t num_send_tokens = ub_expert_send_count[expert_idx];
             if constexpr (kLowLatency)
                 assert(num_send_tokens <= layout::kNumFastSrcSlotsPerExpert);
@@ -369,12 +371,8 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                         meta_bank * layout::kNumMaxExperts + kConfig.get_expert_recv_idx(src_rank_idx, local_expert_idx)));
                 DG_SIMT_WAIT_UNTIL((prefix = *recv_count_ptr) != 0,
                     __asc_simt_vf::printf("MegaMoE source count timeout: core=%u expert=%u source=%u\n", core_idx, local_expert_idx, src_rank_idx));
-                if constexpr (kCountMetadata) {
-                    const auto ready = reinterpret_cast<__gm__ volatile uint64_t*>(kWorkspace.dispatch_return_epoch.get_ptr(
-                        buffer, meta_bank * kConfig.num_ranks + src_rank_idx));
-                    DG_SIMT_WAIT_UNTIL(*ready == ub_meta_bank[1],
-                        __asc_simt_vf::printf("MegaMoE return base timeout: expert=%u source=%u\n", local_expert_idx, src_rank_idx));
-                }
+                // Return bases are independent of count reduction. AIV1 checks
+                // their full epoch before generating any Combine return row.
                 *recv_count_ptr = 0;
                 prefix &= layout::kCountValueMask;
                 *kWorkspace.expert_recv_stats.get_ptr(buffer, src_rank_idx * kNumExpertsPerRank + local_expert_idx) = prefix;

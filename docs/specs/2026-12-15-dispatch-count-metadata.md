@@ -11,3 +11,5 @@
 验证包括本地 count/packet/return-row 映射、零来源、尾块与多块等模型检查，原有布局/flags/Combine/timer CPU 检查，CANN 9.3 950DT 实际编译，以及 EP64 多 seed/token/epoch 正确性和 ClockAlign 对齐 trace。正式性能严格采用用户授权的 AllReduce→一次同步→20次 [20000,30000] BF16 exp→连续30次 MegaMoE、后25次原始 profiler 记录流程，timer关闭。
 
 用户新增验收目标：在每轮紧邻kernel的ClockAlign放行、timer清零在放行之前、全部采完后再读回导出的独立诊断中，3轮×64卡×32 AIV0的 AIV_METADATA 样本池均值小于20 µs；同时报告P95、最大值及逐卡/逐轮分布。
+
+第二版调度约束：首warp专注count收发，权重由其余warp发布，metadata VF退出前仍完成全部权重工作。count规约不等待return_base；AIV1第一次使用某来源基址之前验证完整epoch，并在当前内核内缓存已验证的基址。payload和weight各自的到达检测保留。
