@@ -1,5 +1,7 @@
 # Dispatch 先发送实现计划
 
+本文件保留 bea15bb 的全对端 URMA 方案。当前简化分支采用 [机内 MTE send 对照](../specs/2026-12-15-dispatch-local-mte-comparison.md)。
+
 用户已确认方案，自身全部 chunk 本地 MTE 写 inbox。基于 bf76131。
 
 1. 修改 csrc/backends/urma.hpp、hccl.hpp 与 csrc/apis/mega_moe.hpp，使 Dispatch 模式创建同机其他卡的通道，保留 Combine 的原 peer 集合。端点 bootstrap 使用实际交换的 descriptor，不假定同机卡有跨机 rank graph link。

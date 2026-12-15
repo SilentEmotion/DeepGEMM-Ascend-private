@@ -21,7 +21,6 @@ struct Peer {
 template <uint32_t kNumRanks>
 struct State {
     uint64_t cached_channels;
-    uint64_t combine_peer_mask;
     uint64_t sq, sq_head, sq_doorbell, sq_tail;
     uint64_t cq, cq_tail, cq_doorbell;
     uint32_t sq_depth, cq_depth, cqe_bytes;
@@ -117,7 +116,7 @@ struct Jetty {
                                    (static_cast<uint64_t>(rank_idx) << 48) ^
                                    (static_cast<uint64_t>(kNumRanks) << 36) ^
                                    (static_cast<uint64_t>(core_idx) << 24) ^
-                                   0x5a5a000000000002ull;
+                                   0x5a5a000000000001ull;
         const bool cache_hit = cache_gm != nullptr and
                                asc_load_dev(reinterpret_cast<__gm__ uint64_t*>(cache_gm)) == cache_tag;
         if (cache_hit) {
@@ -142,8 +141,6 @@ struct Jetty {
             return;
         }
         state->cached_channels = 0;
-        state->combine_peer_mask = asc_load_dev(static_cast<__gm__ uint64_t*>(channels) +
-            combine_num_lanes(kNumRanks) * (kNumAICores + kNumRanks));
         const auto lane = combine_lane(core_idx, rank_idx, kNumRanks);
         const auto table = static_cast<__gm__ uint64_t*>(channels) +
                            combine_lane_table_offset(lane, kNumAICores, kNumRanks);
@@ -203,11 +200,8 @@ struct Jetty {
         }
     }
 
-    __aicore__ bool has_dispatch_peer(uint32_t peer_idx) const {
-        return state->peers[peer_idx].size != 0;
-    }
     __aicore__ bool has_peer(uint32_t peer_idx) const {
-        return has_dispatch_peer(peer_idx) and ((state->combine_peer_mask >> peer_idx) & 1);
+        return state->peers[peer_idx].size != 0;
     }
 
     // Acquire the stage before filling WRITEs from its first slot.

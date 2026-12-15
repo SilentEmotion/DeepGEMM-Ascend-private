@@ -1,5 +1,7 @@
 # Dispatch 先发送后接收的修改方案
 
+本文件保留 bea15bb 的全对端 URMA 方案。当前简化分支采用 [机内 MTE send 对照](../specs/2026-12-15-dispatch-local-mte-comparison.md)。
+
 基于已完成 EP64 BS=256 测试的 bf7613129092225bb1c8fdd264b46621e502b9ce，在独立分支实现。工作区现有 2ac6219 的后续改动保留在原分支。
 
 ## 数据路径

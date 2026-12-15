@@ -1911,7 +1911,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     continue;
                 }
                 const uint32_t peer = dispatch_expert / experts_per_rank;
-                assert(peer == rank_idx or jetty.has_dispatch_peer(peer));
+                const bool mte_only = kConfig.num_ranks == 8 or not jetty.has_peer(peer);
                 if constexpr (kTimer) {
                     if (not dispatch_trace_started) {
                         dispatch_source_trace = timer.begin_send(AIV_DISPATCH_SOURCE_WAIT);
@@ -1932,7 +1932,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     timer.finish_send(AIV_DISPATCH_SOURCE_WAIT, dispatch_source_trace, dispatch_expert,
                                       dispatch_row / layout::kDispatchChunkRows, peer,
                                       min(layout::kDispatchChunkRows, total - dispatch_row),
-                                      layout::dispatch_mte_send(peer, rank_idx, packet_prefix, dispatch_row / layout::kDispatchChunkRows));
+                                      layout::dispatch_mte_send(mte_only, packet_prefix, dispatch_row / layout::kDispatchChunkRows));
                     dispatch_source_trace = MAX_DYNAMIC_ITER;
                 }
                 if (dispatch_row == total) {
@@ -1951,7 +1951,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 }
                 const uint32_t count = min(layout::kDispatchChunkRows, total - dispatch_row);
                 const uint32_t chunk = dispatch_row / layout::kDispatchChunkRows;
-                const bool mte_prefix = layout::dispatch_mte_send(peer, rank_idx, packet_prefix, chunk);
+                const bool mte_prefix = layout::dispatch_mte_send(mte_only, packet_prefix, chunk);
                 const uint64_t remote_packet = uint64_t{rank_idx} * kWorkspace.dispatch_packets_per_source + packet_prefix + chunk;
                 uint32_t dispatch_pack_trace = 0;
                 if constexpr (kTimer) {
