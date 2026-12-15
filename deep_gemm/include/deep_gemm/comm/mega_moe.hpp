@@ -254,11 +254,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                     for (uint32_t previous = layout::dispatch_count_begin(expert, kNumExpertsPerRank); previous < expert; ++previous)
                         packet_prefix += layout::dispatch_chunk_count(ub_expert_send_count[previous]);
                     asc_stcg(kWorkspace.dispatch_source_packet_prefix.get_ptr(buffer, expert), packet_prefix);
-                    const uint32_t chunks = layout::dispatch_chunk_count(ub_expert_send_count[expert]);
-                    const uint32_t warm = kConfig.pod_union_sync == layout::PodUnionSync::kOff
-                        ? layout::dispatch_warm_chunks(packet_prefix, chunks) : (expert % kNumExpertsPerRank < 2 and chunks > 0);
-                    asc_stcg(kWorkspace.dispatch_source_rows.get_ptr(buffer, expert),
-                             ub_expert_send_count[expert] | (warm << 24));
+                    asc_stcg(kWorkspace.dispatch_source_rows.get_ptr(buffer, expert), ub_expert_send_count[expert]);
                     asc_threadfence();
                     asc_stcg(kWorkspace.dispatch_source_epoch.get_ptr(buffer, expert), next_epoch);
                 }
@@ -338,7 +334,6 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
     for (uint32_t local_expert_idx = core_idx; thread_idx < kNumThreadsPerWarp and local_expert_idx < kNumExpertsPerRank; local_expert_idx += kNumAICores) {
         const auto src_m_end_ptr = kWorkspace.expert_src_m_end.get_ptr(buffer, local_expert_idx * kConfig.src_m_end_gm_stride);
         uint32_t carry = 0, num_src_ranks = 0;
-        uint32_t min_source_count = ~uint32_t{0}, max_source_count = 0;
         uint32_t first_group_tokens = 0, first_group_src_ranks = 0;
         for (uint32_t src_rank_begin = 0; src_rank_begin < kConfig.num_ranks; src_rank_begin += kNumThreadsPerWarp) {
             const uint32_t src_rank_idx = src_rank_begin + thread_idx;
@@ -354,15 +349,6 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                 *kWorkspace.expert_recv_stats.get_ptr(buffer, src_rank_idx * kNumExpertsPerRank + local_expert_idx) = prefix;
             }
             const uint32_t nonempty = prefix != 0;
-#if !DEEP_GEMM_PACKED_COMBINE
-            if constexpr (kWorkspace.dispatch_urma_write and kLowLatency and
-                          kConfig.pod_union_sync == layout::PodUnionSync::kOff) {
-            const uint32_t group_min = asc_reduce_min(src_rank_idx < kConfig.num_ranks ? prefix : ~uint32_t{0});
-            const uint32_t group_max = asc_reduce_max(prefix);
-            if (group_min < min_source_count) min_source_count = group_min;
-            if (group_max > max_source_count) max_source_count = group_max;
-            }
-#endif
             num_src_ranks += asc_reduce_add(nonempty);
             if constexpr ((kConfig.pod_union_phases or kConfig.pod_union_fixed_m) and kConfig.get_pod_union_group_ranks() < kNumThreadsPerWarp) {
                 // EP32 的组边界在 warp 中间，独立计数前半 warp 的非空来源。
@@ -404,13 +390,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                     num_contributed_m_blocks += kConfig.template get_routed_m_blocks<kLowLatency>(carry);
                 }
             } else {
-                uint32_t stride = get_src_m_stride(carry, num_src_ranks);
-#if !DEEP_GEMM_PACKED_COMBINE
-                if constexpr (kWorkspace.dispatch_urma_write and kLowLatency)
-                    if (carry != 0 and min_source_count == max_source_count)
-                        stride = 0;
-#endif
-                *kWorkspace.expert_src_m_stride.get_ptr(buffer, local_expert_idx) = stride;
+                *kWorkspace.expert_src_m_stride.get_ptr(buffer, local_expert_idx) = get_src_m_stride(carry, num_src_ranks);
                 num_contributed_m_blocks += kConfig.template get_routed_m_blocks<kLowLatency>(carry);
             }
             if (cumulative_local_expert_recv_stats != nullptr)
