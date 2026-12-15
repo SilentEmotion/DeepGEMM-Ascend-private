@@ -283,8 +283,8 @@ def main():
                         help='1: low-latency (default); 0: regular path')
     parser.add_argument('--num-tokens', '--bs', nargs='+', type=int, default=[32, 64, 128, 256, 512, 1024])
     parser.add_argument('--routing', choices=['balanced', 'uniform', 'skew'], default='balanced')
-    parser.add_argument('--combine-policy', choices=('auto', 'mte'), default='auto',
-                        help='select the EP64 Flash Combine backend automatically, or force MTE')
+    parser.add_argument('--combine-policy', choices=('auto', 'mte', 'v5'), default='auto',
+                        help='select the Flash Combine backend automatically (V0), force MTE, or force POD Union V5')
     parser.add_argument('--repo', default=str(Path(__file__).resolve().parents[1]), help='same absolute checkout path on every node')
     parser.add_argument('--env-file', help='absolute shell environment file available on every node')
     parser.add_argument('--python', default='python3', help='worker interpreter after environment setup')

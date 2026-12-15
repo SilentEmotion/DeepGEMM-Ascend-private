@@ -3,6 +3,7 @@
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/layout/mega_moe.hpp>
 #include <deep_gemm/mega_moe_timer.hpp>
+#include <deep_gemm/scheduler/mega_moe.hpp>
 
 #include <c_api/asc_simd.h>
 #include <simt_api/device_functions.h>
@@ -93,56 +94,7 @@ __aicore__ inline void wait_for_block(__gm__ uint8_t* buffer, uint32_t rank_idx,
     } \
 } while (false)
 
-// 枚举原版 M-block，连续同组的块共用一段，混合块必须限制在 ring 容量内。
-template <const auto& kWorkspace, bool kLowLatency>
-__aicore__ inline uint32_t build_pod_v4_schedule(__gm__ uint8_t* buffer, uint32_t rank_idx, uint32_t routed_blocks) {
-    constexpr auto& kConfig = kWorkspace.config;
-    constexpr uint32_t kLocalExperts = kConfig.num_experts / kConfig.num_ranks;
-    constexpr uint32_t kGroupRanks = kConfig.get_pod_union_group_ranks();
-    constexpr uint32_t kMixedLimit = kConfig.get_num_ring_blocks() < layout::kNumCompletionMBlocks ?
-        kConfig.get_num_ring_blocks() : layout::kNumCompletionMBlocks;
-    const auto segments = kWorkspace.pod_v4_segments.get_ptr(buffer);
-    if constexpr (kConfig.pod_union_sync == layout::PodUnionSync::kV5) {
-        // 两组都能填满原版 M-block 且全部结果能留在 ring，才允许延后 C1。
-        bool full_blocks = routed_blocks <= kConfig.get_num_ring_blocks();
-        uint32_t local_blocks = 0;
-        for (uint32_t expert = 0; expert < kLocalExperts and full_blocks; ++expert) {
-            const auto prefix = kWorkspace.expert_src_m_end.get_ptr(buffer, expert * kConfig.src_m_end_gm_stride);
-            const uint32_t total = asc_load_dev(prefix + kConfig.num_ranks - 1);
-            const uint32_t lower = asc_load_dev(prefix + kGroupRanks - 1);
-            full_blocks = lower % layout::BLOCK_M == 0 and total % layout::BLOCK_M == 0;
-            local_blocks += (rank_idx < kGroupRanks ? lower : total - lower) / layout::BLOCK_M;
-        }
-        if (full_blocks and local_blocks != 0 and local_blocks < routed_blocks) {
-            for (uint32_t i = 0; i < local_blocks; ++i)
-                asc_store_dev(segments + i, local_blocks);
-            for (uint32_t i = local_blocks; i < routed_blocks; ++i)
-                asc_store_dev(segments + i, (1u << 24) | routed_blocks);
-            return layout::kPodLagSchedule;
-        }
-    }
-    uint32_t block = 0, begin = 0, traffic = layout::kPodUnionMixed;
-    for (uint32_t expert = 0; expert < kLocalExperts; ++expert) {
-        const auto prefix = kWorkspace.expert_src_m_end.get_ptr(buffer, expert * kConfig.src_m_end_gm_stride);
-        const uint32_t total = asc_load_dev(prefix + kConfig.num_ranks - 1);
-        const uint32_t lower_group_tokens = asc_load_dev(prefix + kGroupRanks - 1);
-        const uint32_t first = expert & 1;
-        const uint32_t split = ((rank_idx / kGroupRanks) ^ first) == 0 ? lower_group_tokens : total - lower_group_tokens;
-        const uint32_t blocks = kConfig.template get_routed_m_blocks<kLowLatency>(total);
-        for (uint32_t local_block = 0; local_block < blocks; ++local_block, ++block) {
-            const auto rows = layout::get_expert_block_rows(total, blocks, local_block);
-            const uint32_t kind = layout::get_pod_union_traffic(rows, split, first);
-            if (kind != traffic or (traffic == layout::kPodUnionMixed and block - begin == kMixedLimit)) {
-                for (; begin < block; ++begin)
-                    asc_store_dev(segments + begin, (traffic << 24) | block);
-                traffic = kind;
-            }
-        }
-    }
-    for (; begin < block; ++begin)
-        asc_store_dev(segments + begin, (traffic << 24) | block);
-    return layout::kPodFixedMSchedule;
-}
+using sched::build_pod_v4_schedule;
 
 // Dispatch, source prefixes, and optional reverse mapping share one VF lifetime
 template <const auto& kWorkspace, bool kLowLatency, bool kTimer>

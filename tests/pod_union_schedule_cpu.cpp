@@ -22,6 +22,8 @@ static_assert(kV5Workspace.progress.blocks.offset == kV4Workspace.progress.block
 constexpr layout::Workspace kDefaultWorkspace{{64, 384, 1, 2304, 6, 5120, 2304}};
 constexpr layout::Workspace kEP32Workspace{
     {32, 192, 1, 2304, 6, 5120, 2304, layout::PodUnionSync::kV3}};
+constexpr layout::Workspace kEP32V5Workspace{
+    {32, 192, 1, 2304, 6, 5120, 2304, layout::PodUnionSync::kV5}};
 static_assert(kV2Workspace.num_max_progress_blocks == kWorkspace.num_max_progress_blocks);
 static_assert(kV2Workspace.pod_phase0_blocks.offset == kWorkspace.pod_phase0_blocks.offset);
 static_assert(kV2Workspace.progress.blocks.offset == kV2Workspace.pod_phase0_drained.offset);
@@ -145,7 +147,7 @@ static void test_v4_original_block_sizes(uint32_t bs, bool skew, uint32_t rank) 
             const uint32_t begin = layout::get_expert_block_rows(total, blocks, block).begin;
             const uint32_t end = layout::get_expert_block_rows(total, blocks, block).end;
             if (not skew)
-                expected.push_back(bs < 512 ? layout::kPodUnionMixed : first ^ (block >= blocks / 2));
+                expected.push_back(bs < 2 * layout::BLOCK_M ? layout::kPodUnionMixed : first ^ (block >= blocks / 2));
             else
                 expected.push_back(layout::get_pod_union_traffic({begin, end}, first ? total - own_rows : own_rows, first));
         }
@@ -170,15 +172,16 @@ static void test_v4_original_block_sizes(uint32_t bs, bool skew, uint32_t rank) 
         assert(expected[block] == (own.end == own.begin ? 1u : (cross.end == cross.begin ? 0u : layout::kPodUnionMixed)));
     }
 
+    const uint32_t built_kind = sched::build_pod_v4_schedule<kV4Workspace, true>(gm.data(), rank, expected.size());
+    assert(built_kind == layout::kPodFixedMSchedule);
     uint32_t end = 0;
     while (end < expected.size()) {
         const uint32_t begin = end++, traffic = expected[begin];
         while (end < expected.size() && expected[end] == traffic &&
                (traffic != layout::kPodUnionMixed || end - begin < layout::kNumCompletionMBlocks))
             ++end;
-        for (uint32_t block = begin; block < end; ++block)
-            *kV4Workspace.pod_v4_segments.get_ptr(gm.data(), block) = (traffic << 24) | end;
         for (uint32_t block = begin; block < end; ++block) {
+            assert(*kV4Workspace.pod_v4_segments.get_ptr(gm.data(), block) == ((traffic << 24) | end));
             const uint32_t window_end = sched::combine_window_end<kV4Workspace, true>(
                 gm.data(), block, expected.size(), 0);
             assert(window_end > block && window_end <= end);
@@ -189,33 +192,99 @@ static void test_v4_original_block_sizes(uint32_t bs, bool skew, uint32_t rank) 
     test_task_order<kV4Workspace>(0, expected.size(), gm.data());
 }
 
-static void test_v5_lag() {
-    constexpr uint32_t split = 12, total = 24;
-    std::vector<uint8_t> gm(kV5Workspace.expert_src_m_stride.offset);
-    *kV5Workspace.pod_v4_schedule_ready.get_ptr(gm.data()) = layout::kPodLagSchedule;
-    for (uint32_t expert = 0; expert < kLocalExperts; ++expert) {
-        auto* prefix = kV5Workspace.expert_src_m_end.get_ptr(gm.data(), expert * kConfig.src_m_end_gm_stride);
-        for (uint32_t src = 0; src < kConfig.num_ranks; ++src)
-            prefix[src] = (src + 1) * 16;
-    }
-    for (uint32_t block = 0; block < total; ++block)
-        *kV5Workspace.pod_v4_segments.get_ptr(gm.data(), block) = block < split ? split : (1u << 24) | total;
+template <const auto& kTestWorkspace>
+static void check_v5_schedule_case(uint32_t bs, bool skew, uint32_t rank, uint32_t expected_kind) {
+    constexpr auto& config = kTestWorkspace.config;
+    constexpr uint32_t kExperts = config.num_experts / config.num_ranks;
+    constexpr uint32_t kGroupRanks = config.get_pod_union_group_ranks();
+    std::vector<uint8_t> gm(kTestWorkspace.expert_src_m_stride.offset);
 
-    for (uint32_t rank : {0u, 32u}) {
-        sched::ExpertCursor<kV5Workspace, true> cursor{.rank_idx = rank};
-        for (uint32_t block = 0; block < total; ++block) {
-            assert(cursor.advance_to(gm.data(), block) == layout::BLOCK_M);
-            assert(cursor.local_expert_idx == block / 2 % kLocalExperts);
-            assert(cursor.first_src_rank == ((rank / 32) ^ (block / split)) * 32);
+    uint32_t total_blocks = 0;
+    uint32_t expected_local_blocks = 0;
+    for (uint32_t expert = 0; expert < kExperts; ++expert) {
+        const uint32_t total = skew ? (expert * 331u + 119u) % (bs + 256u) : bs;
+        const uint32_t own_rows = skew ? (expert * 239u + 11u) % (total + 1u) : total / 2;
+        auto* prefix = kTestWorkspace.expert_src_m_end.get_ptr(gm.data(), expert * config.src_m_end_gm_stride);
+        for (uint32_t src = 0; src < config.num_ranks; ++src) {
+            const uint32_t lower_rows = rank < kGroupRanks ? own_rows : total - own_rows;
+            prefix[src] = src < kGroupRanks ? lower_rows : total;
         }
+        total_blocks += config.template get_routed_m_blocks<true>(total);
+        expected_local_blocks += own_rows / layout::BLOCK_M;
     }
-    test_task_order<kV5Workspace>(split, total, gm.data());
 
-    using layout::PodLagPhase;
-    const std::array<std::array<uint32_t, 2>, 4> expected{{{split, split}, {total, 0}, {total, split}, {total, total}}};
-    for (uint32_t phase = 0; phase < expected.size(); ++phase) {
-        const auto limits = layout::get_pod_lag_limits(static_cast<PodLagPhase>(phase), split, total);
-        assert(limits.pull == expected[phase][0] && limits.push == expected[phase][1]);
+    const uint32_t kind = sched::build_pod_v4_schedule<kTestWorkspace, true>(gm.data(), rank, total_blocks);
+    assert(kind == expected_kind);
+    *kTestWorkspace.pod_v4_schedule_ready.get_ptr(gm.data()) = kind;
+
+    if (kind == layout::kPodLagSchedule) {
+        assert(total_blocks <= config.get_num_ring_blocks());
+        assert(expected_local_blocks > 0 && expected_local_blocks < total_blocks);
+        for (uint32_t b = 0; b < total_blocks; ++b) {
+            const uint32_t seg = *kTestWorkspace.pod_v4_segments.get_ptr(gm.data(), b);
+            assert(seg == (b < expected_local_blocks ? expected_local_blocks : ((1u << 24) | total_blocks)));
+        }
+        sched::ExpertCursor<kTestWorkspace, true> cursor{.rank_idx = rank};
+        const uint32_t blocks_per_group_expert = bs / 2 / layout::BLOCK_M;
+        for (uint32_t b = 0; b < total_blocks; ++b) {
+            uint32_t begin = 0;
+            const uint32_t valid_m = cursor.advance_to(gm.data(), b, &begin);
+            assert(valid_m == layout::BLOCK_M);
+            assert(cursor.phase_major);
+            assert(cursor.local_expert_idx == (b / blocks_per_group_expert) % kExperts);
+            assert(cursor.first_src_rank == ((rank / kGroupRanks) ^ (b / expected_local_blocks)) * kGroupRanks);
+            assert(begin == (b % blocks_per_group_expert) * layout::BLOCK_M);
+        }
+        test_task_order<kTestWorkspace>(expected_local_blocks, total_blocks, gm.data());
+        using layout::PodLagPhase;
+        const std::array<std::array<uint32_t, 2>, 4> expected_limits{
+            {{expected_local_blocks, expected_local_blocks},
+             {total_blocks, 0},
+             {total_blocks, expected_local_blocks},
+             {total_blocks, total_blocks}}};
+        for (uint32_t phase = 0; phase < expected_limits.size(); ++phase) {
+            const auto limits = layout::get_pod_lag_limits(
+                static_cast<PodLagPhase>(phase), expected_local_blocks, total_blocks);
+            assert(limits.pull == expected_limits[phase][0] && limits.push == expected_limits[phase][1]);
+        }
+    } else {
+        sched::ExpertCursor<kTestWorkspace, true> cursor{.rank_idx = rank};
+        for (uint32_t b = 0; b < total_blocks; ++b) {
+            uint32_t begin = 0;
+            const uint32_t valid_m = cursor.advance_to(gm.data(), b, &begin);
+            assert(!cursor.phase_major);
+            assert(valid_m > 0 && valid_m <= layout::BLOCK_M);
+            const auto own = sched::get_pod_v4_rows(gm.data(), cursor, begin, valid_m, 0);
+            const auto cross = sched::get_pod_v4_rows(gm.data(), cursor, begin, valid_m, 1);
+            assert(own.end - own.begin + cross.end - cross.begin == valid_m);
+            const uint32_t window_end = sched::combine_window_end<kTestWorkspace, true>(
+                gm.data(), b, total_blocks, 0);
+            assert(window_end > b && window_end <= total_blocks);
+            assert((sched::combine_window_end<kTestWorkspace, true>(
+                gm.data(), window_end - 1, total_blocks, 0) == window_end));
+        }
+        test_task_order<kTestWorkspace>(0, total_blocks, gm.data());
+    }
+}
+
+static void test_v5_lag() {
+    // M128 (BLOCK_M=128) with 48 ring slots:
+    // - BS=0, 32, 64, 128 balanced -> V4 fallback (empty or mixed blocks)
+    // - BS=256 (12 blk), 512 (24 blk), 1024 (48 blk) balanced -> V5 Lag
+    // - BS=2048 (96 blk > 48 ring) balanced and skewed cases -> V4 fallback
+    for (uint32_t rank : {0u, 32u}) {
+        for (uint32_t bs : {0u, 32u, 64u, 128u, 2048u})
+            check_v5_schedule_case<kV5Workspace>(bs, false, rank, layout::kPodFixedMSchedule);
+        for (uint32_t bs : {256u, 512u, 1024u})
+            check_v5_schedule_case<kV5Workspace>(bs, false, rank, layout::kPodLagSchedule);
+        for (uint32_t bs : {256u, 512u, 1024u, 2048u})
+            check_v5_schedule_case<kV5Workspace>(bs, true, rank, layout::kPodFixedMSchedule);
+    }
+    for (uint32_t rank : {0u, 16u}) {
+        check_v5_schedule_case<kEP32V5Workspace>(128u, false, rank, layout::kPodFixedMSchedule);
+        for (uint32_t bs : {256u, 512u, 1024u})
+            check_v5_schedule_case<kEP32V5Workspace>(bs, false, rank, layout::kPodLagSchedule);
+        check_v5_schedule_case<kEP32V5Workspace>(2048u, false, rank, layout::kPodFixedMSchedule);
     }
 }
 
@@ -308,10 +377,10 @@ static void check_global_slots(std::vector<uint32_t> sizes, uint32_t split = 0) 
     uint32_t stride = peers == 1 ? 1 : (count + peers - 1) / peers;
     while (std::gcd(stride, count) != 1) ++stride;
     std::vector<uint32_t> seen(sizes.size()), visits(sizes.size()), producer(count, UINT32_MAX);
-    const auto blocks = kDefaultWorkspace.config.get_routed_m_blocks<true>(count);
+    const auto blocks = split ? 2u : kDefaultWorkspace.config.get_routed_m_blocks<true>(count);
     for (uint32_t b = 0; b < blocks; ++b) {
-        auto range = layout::get_expert_block_rows(count, blocks, b);
-        if (split) range = b == 0 ? layout::ExpertBlockRows{0, split} : layout::ExpertBlockRows{split, count};
+        auto range = split ? (b == 0 ? layout::ExpertBlockRows{0, split} : layout::ExpertBlockRows{split, count})
+                           : layout::get_expert_block_rows(count, blocks, b);
         const uint32_t rows = range.end - range.begin;
         const uint32_t base = split && b == 0 ? layout::BLOCK_M - rows : 0;
         DispatchDestination map;
@@ -369,8 +438,11 @@ static void test_global_slots() {
         assert(layout::return_batch_width(bs) == 1);
     for (uint32_t bs : {128u, 192u, 256u, 511u, 512u})
         assert(layout::return_batch_width(bs) == 4);
-    for (uint32_t split = 65; split <= 256; ++split) {
-        check_global_slots({0, 17, 183, 0, 1, 120}, split);
+    for (uint32_t split = 33; split <= layout::BLOCK_M; ++split) {
+        check_global_slots({0, 17, 73, 0, 1, 70}, split);
+    }
+    for (uint32_t split = 1; split < 121; ++split) {
+        check_global_slots({0, 17, 43, 0, 1, 60}, split);
     }
     // Large prefixes require 64-bit floor sums even though each slot fits in 24 bits.
     constexpr auto n = layout::kCountValueMask;
@@ -413,7 +485,7 @@ int main() {
     }
     test_completion_windows();
     for (uint32_t rank : {3u, 35u}) {
-        for (uint32_t bs : {32u, 256u, 512u, 1024u})
+        for (uint32_t bs : {32u, 64u, 128u, 256u, 512u, 1024u, 2048u})
             test_v4_original_block_sizes(bs, false, rank);
         test_v4_original_block_sizes(0, true, rank);
     }

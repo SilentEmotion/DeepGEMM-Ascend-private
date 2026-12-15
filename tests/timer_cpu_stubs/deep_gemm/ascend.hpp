@@ -19,3 +19,8 @@ template <typename T>
 T asc_load_dev(const T* ptr) {
     return *ptr;
 }
+
+template <typename T>
+void asc_store_dev(T* ptr, T value) {
+    *ptr = value;
+}

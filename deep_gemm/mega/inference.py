@@ -20,7 +20,7 @@ class SymmBuffer:
     Registered allocations stay in the pool until process exit; destroy() does not free HBM.
     Allocation order and buffer/handle owner lifetimes must match across ranks.
     Use base to share one allocation across sequential configurations.
-    This M128/N512 build uses V0; leave union_sync and union_port_ids unset.
+    POD Union modes (union_sync='v2'|'v3'|'v4'|'v5' with union_port_ids) require EP32 or EP64 and explicit low_latency=True.
     Data views borrow memory: keep a SymmBuffer owner alive until all accesses complete.
     dispatch_urma_write=True adds cross-host Dispatch WRITEs on the prepared Combine
     queues; use low_latency=True, combine_urma=True and no POD Union mapping.

@@ -32,7 +32,14 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
                                        uint32_t pod_union_sync, bool dispatch_urma_write = false) {
     DJ_HOST_ASSERT(num_ranks > 0 and num_ranks < 256);
     const auto union_sync = static_cast<layout::PodUnionSync>(pod_union_sync);
-    DJ_HOST_ASSERT(union_sync == layout::PodUnionSync::kOff, "M128/N512 currently supports V0 only");
+    DJ_HOST_ASSERT(union_sync == layout::PodUnionSync::kOff or union_sync == layout::PodUnionSync::kV2 or
+                   union_sync == layout::PodUnionSync::kV3 or union_sync == layout::PodUnionSync::kV4 or
+                   union_sync == layout::PodUnionSync::kV5,
+                   "Invalid POD Union sync mode {}", pod_union_sync);
+    DJ_HOST_ASSERT(union_sync == layout::PodUnionSync::kOff or layout::supports_pod_union(num_ranks),
+                   "POD Union phases require EP32 or EP64");
+    DJ_HOST_ASSERT(not dispatch_urma_write or union_sync == layout::PodUnionSync::kOff,
+                   "Dispatch URMA requires POD Union disabled");
     DJ_HOST_ASSERT(num_experts > 0 and num_experts % num_ranks == 0);
     DJ_HOST_ASSERT(num_experts <= layout::kNumMaxExperts and num_experts / num_ranks <= layout::kNumMaxLocalExperts);
     DJ_HOST_ASSERT(num_max_tokens_per_rank > 0);

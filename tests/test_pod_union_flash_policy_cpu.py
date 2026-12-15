@@ -20,7 +20,7 @@ spec.loader.exec_module(policy)
 
 
 class FlashCombinePolicyTests(unittest.TestCase):
-    def test_matrix_allocates_and_prepares_each_workspace_once(self):
+    def _run_stubbed_matrix(self, combine_policy: str, routing: str = 'uniform'):
         source = (TEST_DIR / 'test_mega_moe.py').read_text(encoding='utf-8')
         main = next(node for node in ast.parse(source).body if isinstance(node, ast.FunctionDef) and node.name == 'test')
         roots, observed, prepared = [], [], []
@@ -73,8 +73,8 @@ class FlashCombinePolicyTests(unittest.TestCase):
                 (case.tokens, case.buffer.sync, case.combine_urma)))
         exec(compile(ast.Module(body=[main], type_ignores=[]), 'test_mega_moe.py', 'exec'), scope)
         args = SimpleNamespace(
-            num_processes=8, low_latency=True, combine_policy='auto', profile_timer=False, timer_dir=None,
-            clock_align=False, skip_baseline=True, routing='uniform', rms_norm=False, rms_eps=None,
+            num_processes=8, low_latency=True, combine_policy=combine_policy, profile_timer=False, timer_dir=None,
+            clock_align=False, skip_baseline=True, routing=routing, rms_norm=False, rms_eps=None,
             out_dtype='bf16', skip_correctness=True, skip_prof=False, samples_dir=None,
             skip_baseline_timing=True, measure_timer=False,
             configs=[((5120, 2304), 384, 6, bs, 1, None, 10.0) for bs in (32, 64, 128, 256, 512, 1024)])
@@ -83,6 +83,10 @@ class FlashCombinePolicyTests(unittest.TestCase):
             os.environ.pop('DEEP_GEMM_POD_UNION_URMA_MIN_TOKENS', None)
             with redirect_stdout(StringIO()):
                 scope['test'](0, args)
+        return roots, prepared, observed
+
+    def test_matrix_allocates_and_prepares_each_workspace_once(self):
+        roots, prepared, observed = self._run_stubbed_matrix('auto')
         self.assertEqual(roots, [(None, 1024)])
         hosts = tuple(rank // 8 for rank in range(64))
         self.assertEqual(prepared, [(None, hosts)])
@@ -114,6 +118,31 @@ class FlashCombinePolicyTests(unittest.TestCase):
         for bs in (0, 192, 768, 4096):
             with self.subTest(bs=bs):
                 self.assertEqual(select(bs, **flash).backend, 'v0')
+
+    def test_force_v5_policy_and_matrix_allocation(self):
+        flash = dict(ep=64, local_ranks=8, hidden=5120, intermediate_hidden=2304,
+                     experts=384, topk=6, shared=1, low_latency=True)
+        select = policy.select_pod_union_flash_policy
+        for bs in (32, 64, 128, 256, 512, 1024, 2048):
+            selected = select(bs, **flash, force_v5=True)
+            self.assertEqual(selected, policy.PodUnionFlashPolicy(True, 'v5'))
+            self.assertEqual(selected.backend, 'v5')
+        self.assertEqual(select(256, **(flash | {'ep': 32}), force_v5=True).backend, 'v5')
+        for bad in ({'ep': 16}, {'local_ranks': 4}, {'low_latency': False}, {'low_latency': None}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    select(256, **(flash | bad), force_v5=True)
+        with self.assertRaises(ValueError):
+            select(4097, **flash, force_v5=True)
+        with self.assertRaises(ValueError):
+            select(256, **flash, force_mte=True, force_v5=True)
+
+        roots, prepared, observed = self._run_stubbed_matrix('v5', routing='balanced')
+        self.assertEqual(roots, [('v5', 1024)])
+        hosts = tuple(rank // 8 for rank in range(64))
+        self.assertEqual(prepared, [('v5', hosts)])
+        self.assertEqual(observed, [(32, 'v5', True), (64, 'v5', True), (128, 'v5', True),
+                                    (256, 'v5', True), (512, 'v5', True), (1024, 'v5', True)])
 
 
 if __name__ == '__main__':
