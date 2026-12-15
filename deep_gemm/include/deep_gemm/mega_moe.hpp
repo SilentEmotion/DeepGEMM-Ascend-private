@@ -1491,7 +1491,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     uint32_t num_routed_m_blocks = 0;  // Routed pool only; shared blocks are separate
     uint32_t phase0_blocks = 0;
     bool phase0_released = !kConfig.pod_union_phases;
-    // 混合段三遍：组内只拉；跨组拉和写；最后补组内写。
+    // V4 混合段三遍：D1；D2/C2；C1。V5 严格按 D 完成后再发 C：混合段四遍（D1；D2；C1；C2），纯段两遍（D；C）。
     uint32_t v4_begin = 0, v4_end = 0, v4_group = 0, v4_pass = 0;
     bool v4_mixed = false;
     uint32_t lag_split = 0;
@@ -2167,7 +2167,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             ++ push.pool_block_idx;
 
             // Enqueue completion publication after this batch's stores, including empty row owners
-            if ((not kConfig.pod_union_fixed_m or not v4_mixed or v4_pass == 2) and
+            constexpr uint32_t kMixedFinalPass = kConfig.pod_union_sync == layout::PodUnionSync::kV5 ? 3u : 2u;
+            if ((not kConfig.pod_union_fixed_m or not v4_mixed or v4_pass == kMixedFinalPass) and
                 (not kLowLatency or num_routed_m_blocks > kConfig.get_num_ring_blocks()) and
                 push.pool_block_idx == sched::combine_window_end<kWorkspace, kLowLatency>(
                     buffer, pool_block_idx, num_routed_m_blocks, phase0_blocks)) {
@@ -2252,6 +2253,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
     sched::ExpertCursor<kWorkspace, kLowLatency> v4_pull_begin, v4_push_begin;
     const auto advance_v4_segment = [&]() __aicore__ {
+        constexpr bool kStrictDThenC = kConfig.pod_union_sync == layout::PodUnionSync::kV5;
         if (v4_begin == v4_end) {
             const uint32_t segment = asc_load_dev(kWorkspace.pod_v4_segments.get_ptr(buffer, v4_begin));
             v4_end = segment & layout::kCountValueMask;
@@ -2264,7 +2266,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 v4_push_begin = push.expert;
             }
         }
-        if (pull.pool_block_idx != v4_end or ((not v4_mixed or v4_pass != 0) and push.pool_block_idx != v4_end))
+        const bool pure_split = kStrictDThenC and not v4_mixed and
+            (v4_end - v4_begin <= kConfig.get_num_ring_blocks());
+        const bool wait_push = v4_mixed
+            ? (kStrictDThenC ? v4_pass >= 2 : v4_pass != 0)
+            : (not pure_split or v4_pass != 0);
+        if (pull.pool_block_idx != v4_end or (wait_push and push.pool_block_idx != v4_end))
             return;
         close_sched_poll();
         TimerScope<kTimer> trace(timer, AIV1_SCHED_POLL);
@@ -2275,10 +2282,22 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             v4_group = 1;
             v4_pass = 1;
         } else if (v4_mixed and v4_pass == 1) {
+            if constexpr (kStrictDThenC) {
+                v4_group = 0;
+                v4_pass = 2;
+            } else {
+                push.expert = v4_push_begin;
+                push.pool_block_idx = v4_begin;
+                v4_group = 0;
+                v4_pass = 2;
+            }
+        } else if (kStrictDThenC and v4_mixed and v4_pass == 2) {
             push.expert = v4_push_begin;
             push.pool_block_idx = v4_begin;
-            v4_group = 0;
-            v4_pass = 2;
+            v4_group = 1;
+            v4_pass = 3;
+        } else if (pure_split and v4_pass == 0) {
+            v4_pass = 1;
         } else {
             v4_begin = v4_end;
         }
@@ -2311,12 +2330,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         }
         const uint32_t phase_limit = phase0_released ? num_routed_m_blocks : phase0_blocks;
         const auto lag_limits = layout::get_pod_lag_limits(lag_phase, lag_split, num_routed_m_blocks);
+        const bool v4_push_blocked = (v4_mixed and (kConfig.pod_union_sync == layout::PodUnionSync::kV5 ? v4_pass < 2 : v4_pass == 0)) or
+            (kConfig.pod_union_sync == layout::PodUnionSync::kV5 and not v4_mixed and v4_pass == 0 and
+             v4_end - v4_begin <= kConfig.get_num_ring_blocks());
         const uint32_t pull_limit = lag_enabled ? lag_limits.pull :
             (kConfig.pod_union_fixed_m ? v4_end : phase_limit);
         const uint32_t push_limit = lag_enabled ? lag_limits.push :
-            (kConfig.pod_union_fixed_m ? (v4_mixed and v4_pass == 0 ? v4_begin : v4_end) : phase_limit);
+            (kConfig.pod_union_fixed_m ? (v4_push_blocked ? v4_begin : v4_end) : phase_limit);
         const bool pull_finished = phase0_released and metadata_ready and pull.pool_block_idx == num_routed_m_blocks;
-        if (pull_finished and (epi.phase == sched::BlockPhase::kDone or (kLowLatency and epi.phase == sched::BlockPhase::kSharedLinear2)) and
+        const bool v4_finished = not kConfig.pod_union_fixed_m or lag_enabled or v4_begin == num_routed_m_blocks;
+        if (pull_finished and v4_finished and (epi.phase == sched::BlockPhase::kDone or (kLowLatency and epi.phase == sched::BlockPhase::kSharedLinear2)) and
             (kLowLatency or published_prefix == ~uint64_t{0}) and push.pool_block_idx == num_routed_m_blocks and
             dispatch_expert >= kConfig.num_experts) {
             close_sched_poll();
@@ -2328,9 +2351,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         if ((metadata_ready and pull.pool_block_idx < pull_limit) or
             (not kConfig.pod_union_phases and not kConfig.pod_union_fixed_m and not metadata_ready and kLowLatency and pull.pool_block_idx < num_first_wave_blocks))
             advance_dispatch_pull();
-        // D1 的最后一笔 pull 提交后立刻冻结 C1，先排空再进入 D2。
-        if (metadata_ready and push.pool_block_idx < push_limit and
-            (not lag_enabled or lag_phase != layout::PodLagPhase::kD1 or pull.pool_block_idx < lag_split))
+        if (metadata_ready and push.pool_block_idx < push_limit)
             advance_combine_push();
         // Return epilogue credits and submit sends before spending the remaining turn on reduction
         if (not kLowLatency and pull_finished and epi.m_idx_in_block == 0)

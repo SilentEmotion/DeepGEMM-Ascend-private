@@ -114,7 +114,7 @@ enum class PodLagPhase : uint32_t { kD1, kD2, kC1, kC2 };
 struct PodLagLimits { uint32_t pull, push; };
 static constexpr __aicore__ __attribute__((always_inline)) PodLagLimits get_pod_lag_limits(PodLagPhase phase, uint32_t split, uint32_t blocks) {
     if (phase == PodLagPhase::kD1)
-        return {split, split};
+        return {split, 0};
     if (phase == PodLagPhase::kD2)
         return {blocks, 0};
     return {blocks, phase == PodLagPhase::kC1 ? split : blocks};

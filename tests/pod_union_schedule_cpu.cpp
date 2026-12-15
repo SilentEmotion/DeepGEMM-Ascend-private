@@ -238,7 +238,7 @@ static void check_v5_schedule_case(uint32_t bs, bool skew, uint32_t rank, uint32
         test_task_order<kTestWorkspace>(expected_local_blocks, total_blocks, gm.data());
         using layout::PodLagPhase;
         const std::array<std::array<uint32_t, 2>, 4> expected_limits{
-            {{expected_local_blocks, expected_local_blocks},
+            {{expected_local_blocks, 0},
              {total_blocks, 0},
              {total_blocks, expected_local_blocks},
              {total_blocks, total_blocks}}};
