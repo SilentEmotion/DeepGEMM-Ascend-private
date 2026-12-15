@@ -2815,9 +2815,9 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(ub_offsets), reinterpret_cast<__gm__ uint8_t*>(sym_buffer.offsets), 1, sizeof(ub_offsets), sizeof(ub_offsets));
         notify<PIPE_MTE2, PIPE_V>(kOffsetsFull);
         wait<PIPE_MTE2, PIPE_V>(kOffsetsFull);
-        asc_vf_call<comm::build_metadata<kWorkspace, kLowLatency>>(
+        asc_vf_call<comm::build_metadata<kWorkspace, kLowLatency, kTimer>>(
             dim3(layout::kNumDispatchThreads, 1, 1), buffer, num_tokens, rank_idx,
-            core_idx, ub_offsets, cumulative_local_expert_recv_stats);
+            core_idx, ub_offsets, cumulative_local_expert_recv_stats, timer_data);
     }
 
     // Both AIVs own round-robin tokens and reduce as their producers finish

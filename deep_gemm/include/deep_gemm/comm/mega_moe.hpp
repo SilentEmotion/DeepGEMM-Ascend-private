@@ -2,6 +2,7 @@
 
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/layout/mega_moe.hpp>
+#include <deep_gemm/mega_moe_timer.hpp>
 
 #include <c_api/asc_simd.h>
 #include <simt_api/device_functions.h>
@@ -143,11 +144,29 @@ __aicore__ inline uint32_t build_pod_v4_schedule(__gm__ uint8_t* buffer, uint32_
     return layout::kPodFixedMSchedule;
 }
 
+// Diagnostic branch only: AIV0 never emits AIC_GMM1_ISSUE tags. Reserve its
+// unused tag cells for per-warp clock64 snapshots, without changing timer ABI.
+template <bool Enabled>
+__simt_callee__ __aicore__ inline void metadata_phase(__gm__ int64_t* timer_data,
+                                                    uint32_t core, uint32_t phase) {
+    if constexpr (Enabled) {
+        static_assert(layout::kNumDispatchThreads / kNumThreadsPerWarp * 12 <= AscendTimer::MAX_TAGGED_ITER);
+        if (threadIdx.x % kNumThreadsPerWarp == 0) {
+            const uint64_t index = AscendTimer::N_TIMING_COUNT_END +
+                (3 * core + 1) * AscendTimer::TAGS_PER_CORE + 2 * AscendTimer::MAX_TAGGED_ITER +
+                (threadIdx.x / kNumThreadsPerWarp) * 12 + phase;
+            asc_stcg(timer_data + index, static_cast<int64_t>(clock64()));
+        }
+    }
+}
+
 // Dispatch, source prefixes, and optional reverse mapping share one VF lifetime
-template <const auto& kWorkspace, bool kLowLatency>
+template <const auto& kWorkspace, bool kLowLatency, bool kProfile>
 __simt_vf__ __aicore__ __launch_bounds__(layout::kNumDispatchThreads)
 void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx, uint32_t core_idx,
-                     __ubuf__ const int64_t* ub_offsets, __gm__ int32_t* cumulative_local_expert_recv_stats) {
+                     __ubuf__ const int64_t* ub_offsets, __gm__ int32_t* cumulative_local_expert_recv_stats,
+                     __gm__ int64_t* timer_data) {
+    metadata_phase<kProfile>(timer_data, core_idx, 0);
     constexpr auto& kConfig = kWorkspace.config;
     constexpr uint32_t kNumExpertsPerRank = kConfig.num_experts / kConfig.num_ranks;
 #if DEEP_GEMM_PACKED_COMBINE
@@ -169,6 +188,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         asc_syncthreads();
     }
     const uint64_t meta_bank = kLowLatency ? ub_meta_bank[0] : 0ull;
+    metadata_phase<kProfile>(timer_data, core_idx, 1);
 
     if (core_idx < num_metadata_cores) {
         uint64_t next_epoch = 0;
@@ -248,6 +268,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         // Retire each core's staging before reading the expert counts and slots.
         asc_threadfence();
         asc_syncthreads();
+        metadata_phase<kProfile>(timer_data, core_idx, 2);
         if (core_idx == 0 and thread_idx == 0) {
             *kWorkspace.dispatch_epoch.get_ptr(buffer) = next_epoch;
             if constexpr (not kLowLatency)
@@ -267,6 +288,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                 }
             }
         }
+        metadata_phase<kProfile>(timer_data, core_idx, 3);
         // The owner interval fits one warp; each count lane also published its local prefix.
         const auto send_counts = [&]() __aicore__ __simt_callee__ {
             for (uint32_t expert_idx = expert_begin + thread_idx; expert_idx < expert_end; expert_idx += layout::kNumDispatchThreads) {
@@ -299,6 +321,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         };
         if constexpr (kLowLatency)
             send_counts();
+        metadata_phase<kProfile>(timer_data, core_idx, 4);
         // Keep the count warp available for incoming counts while other warps
         // ship weights. Count reduction is independent of outgoing weight records.
         constexpr uint32_t kNumWarps = layout::kNumDispatchThreads / kNumThreadsPerWarp;
@@ -356,6 +379,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         }
     }
 
+    metadata_phase<kProfile>(timer_data, core_idx, 5);
     // Retire outgoing counts while the first warp builds incoming prefixes.
     uint32_t num_contributed_m_blocks = 0, contributed_phase0_blocks = 0;
     for (uint32_t local_expert_idx = core_idx; thread_idx < kNumThreadsPerWarp and local_expert_idx < kNumExpertsPerRank; local_expert_idx += kNumAICores) {
@@ -433,6 +457,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                 asc_atomic_add(cumulative_local_expert_recv_stats + local_expert_idx, static_cast<int32_t>(carry));
         }
     }
+    metadata_phase<kProfile>(timer_data, core_idx, 6);
     if (thread_idx < kNumThreadsPerWarp and core_idx < kNumExpertsPerRank) {
         asc_threadfence();
         if (thread_idx == 0) {
@@ -444,6 +469,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             asc_atomic_add(kWorkspace.routed_m_block_count.get_ptr(buffer), layout::kCountArrivalBit + num_contributed_m_blocks);
         }
     }
+    metadata_phase<kProfile>(timer_data, core_idx, 7);
     if (thread_idx == 0) {
         const auto routed_m_block_count_ptr = reinterpret_cast<__gm__ volatile uint32_t*>(kWorkspace.routed_m_block_count.get_ptr(buffer));
         uint32_t packed_count;
@@ -451,6 +477,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             __asc_simt_vf::printf("MegaMoE metadata count timeout: rank=%u core=%u packed_count=0x%x\n", rank_idx, core_idx, packed_count));
     }
 
+    metadata_phase<kProfile>(timer_data, core_idx, 8);
     // Large-batch early reduction needs each route's producer block; low-latency mode waits on the final prefix.
     if constexpr (not kLowLatency) {
         asc_syncthreads();
@@ -489,6 +516,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         asc_threadfence();
         asc_syncthreads();
     }
+    metadata_phase<kProfile>(timer_data, core_idx, 9);
 }
 
 #undef DG_SIMT_WAIT_UNTIL
