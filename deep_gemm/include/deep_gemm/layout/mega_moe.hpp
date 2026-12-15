@@ -29,6 +29,13 @@ constexpr uint32_t kJettyCacheBytesPerCore = 3200;
 // SIMT threads per metadata VF
 constexpr uint32_t kNumDispatchThreads = 512;
 constexpr uint32_t kDispatchChunkRows = 16;
+// Prefix is the compact packet index among this destination's experts.
+__aicore__ constexpr uint32_t dispatch_warm_chunks(uint32_t prefix, uint32_t chunks) {
+    return prefix >= 2 ? 0 : (chunks < 2 - prefix ? chunks : 2 - prefix);
+}
+__aicore__ constexpr bool dispatch_mte_send(uint32_t peer, uint32_t rank, uint32_t prefix, uint32_t chunk) {
+    return peer == rank or prefix + chunk < 2;
+}
 // All sources prioritize the same experts so their first GMM1 blocks can fill.
 __aicore__ constexpr bool dispatch_mte_prefix(uint32_t local_expert, uint32_t chunk) {
     return local_expert < 2 and chunk == 0;

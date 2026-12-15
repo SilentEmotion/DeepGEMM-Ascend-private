@@ -83,7 +83,7 @@ struct SymmBuffer {
         DJ_HOST_ASSERT((num_ranks == 8 and rank_hosts.empty()) or rank_hosts.size() == num_ranks,
                        "EP{} Combine URMA requires one host ID per rank", num_ranks);
         const c10::DeviceGuard guard(buffer.device());
-        allocation->init_urma(kNumAICores, rank_hosts);
+        allocation->init_urma(kNumAICores, rank_hosts, dispatch_urma_write);
         if (!combine_urma_rows.defined()) {
             combine_urma_rows = torch::empty({kNumAICores}, buffer.options().dtype(torch::kInt32));
         }

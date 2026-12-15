@@ -33,11 +33,12 @@ struct UrmaChannels {
     std::vector<ChannelHandle> channels;
     std::vector<std::string> names;
     const std::vector<uint32_t> rank_hosts;
+    const bool dispatch_all_peers;
     void* device_channels = nullptr;
 
     UrmaChannels(HcclComm comm, void* buffer, uint64_t num_bytes, uint32_t rank_idx,
                  uint32_t num_ranks, uint32_t num_jetties, const std::string& buffer_name,
-                 const std::vector<uint32_t>& rank_hosts): rank_hosts(rank_hosts) {
+                 const std::vector<uint32_t>& rank_hosts, bool dispatch_all_peers): rank_hosts(rank_hosts), dispatch_all_peers(dispatch_all_peers) {
         if (num_ranks == 1)
             return;
 
@@ -118,34 +119,27 @@ struct UrmaChannels {
             DJ_HOST_ASSERT(local[lane].port > 0 and local[lane].port <= UINT16_MAX);
         }
 
-        std::vector<uint16_t> ports(num_ranks);
-        if (num_lanes == 1) {
-            // Preserve the original single-endpoint bootstrap for EP8/EP16.
-            void* device_ports = nullptr;
-            const size_t num_port_bytes = num_ranks * sizeof(uint16_t);
-            DJ_ACL_CHECK(aclrtMalloc(&device_ports, num_port_bytes + sizeof(uint16_t), ACL_MEM_MALLOC_NORMAL_ONLY));
-            auto local_port = static_cast<uint8_t*>(device_ports) + num_port_bytes;
-            const auto port_value = static_cast<uint16_t>(local[0].port);
-            DJ_ACL_CHECK(aclrtMemcpy(local_port, sizeof(port_value), &port_value, sizeof(port_value), ACL_MEMCPY_HOST_TO_DEVICE));
-            const auto stream = c10_npu::getCurrentNPUStream();
-            DG_HCOMM_CHECK(HcclAllGather(local_port, device_ports, 1, HCCL_DATA_TYPE_UINT16, comm, stream));
-            DJ_ACL_CHECK(aclrtSynchronizeStream(stream));
-            DJ_ACL_CHECK(aclrtMemcpy(ports.data(), num_port_bytes, device_ports, num_port_bytes, ACL_MEMCPY_DEVICE_TO_HOST));
-            DJ_ACL_CHECK(aclrtFree(device_ports));
-        } else {
-            // Exchange each rank's locally selected endpoint; do not infer remote width.
-            const size_t local_bytes = local.size() * sizeof(Bootstrap);
-            const size_t remote_bytes = num_ranks * local_bytes;
-            void* device_bootstrap = nullptr;
-            DJ_ACL_CHECK(aclrtMalloc(&device_bootstrap, remote_bytes + local_bytes, ACL_MEM_MALLOC_NORMAL_ONLY));
-            const auto send = static_cast<uint8_t*>(device_bootstrap) + remote_bytes;
-            DJ_ACL_CHECK(aclrtMemcpy(send, local_bytes, local.data(), local_bytes, ACL_MEMCPY_HOST_TO_DEVICE));
-            const auto stream = c10_npu::getCurrentNPUStream();
-            DG_HCOMM_CHECK(HcclAllGather(send, device_bootstrap, local_bytes, HCCL_DATA_TYPE_UINT8, comm, stream));
-            DJ_ACL_CHECK(aclrtSynchronizeStream(stream));
-            remote.resize(num_ranks * num_lanes);
-            DJ_ACL_CHECK(aclrtMemcpy(remote.data(), remote_bytes, device_bootstrap, remote_bytes, ACL_MEMCPY_DEVICE_TO_HOST));
-            DJ_ACL_CHECK(aclrtFree(device_bootstrap));
+        // Exchange endpoints for all modes so same-host Dispatch can use the
+        // registered UBC_CTP endpoint without inventing a rank-graph link.
+        const size_t local_bytes = local.size() * sizeof(Bootstrap);
+        const size_t remote_bytes = num_ranks * local_bytes;
+        void* device_bootstrap = nullptr;
+        DJ_ACL_CHECK(aclrtMalloc(&device_bootstrap, remote_bytes + local_bytes, ACL_MEM_MALLOC_NORMAL_ONLY));
+        const auto send = static_cast<uint8_t*>(device_bootstrap) + remote_bytes;
+        DJ_ACL_CHECK(aclrtMemcpy(send, local_bytes, local.data(), local_bytes, ACL_MEMCPY_HOST_TO_DEVICE));
+        const auto stream = c10_npu::getCurrentNPUStream();
+        DG_HCOMM_CHECK(HcclAllGather(send, device_bootstrap, local_bytes, HCCL_DATA_TYPE_UINT8, comm, stream));
+        DJ_ACL_CHECK(aclrtSynchronizeStream(stream));
+        remote.resize(num_ranks * num_lanes);
+        DJ_ACL_CHECK(aclrtMemcpy(remote.data(), remote_bytes, device_bootstrap, remote_bytes, ACL_MEMCPY_DEVICE_TO_HOST));
+        DJ_ACL_CHECK(aclrtFree(device_bootstrap));
+        uint64_t combine_peer_mask = 0;
+        for (const auto peer: peer_ranks)
+            combine_peer_mask |= uint64_t{1} << peer;
+        if (dispatch_all_peers) {
+            peer_ranks.clear();
+            for (uint32_t peer = 0; peer < num_ranks; ++peer)
+                if (peer != rank_idx) peer_ranks.push_back(peer);
         }
 
         const uint32_t num_peers = peer_ranks.size();
@@ -164,13 +158,12 @@ struct UrmaChannels {
                 for (uint32_t peer_slot = 0; peer_slot < num_peers; ++ peer_slot) {
                     const uint32_t peer_idx = peer_ranks[peer_slot];
                     if (group_idx + 1 == num_groups and num_extra_channels != 0) {
-                        if (rank_hosts.empty()) {
+                        if (dispatch_all_peers or rank_hosts.empty()) {
                             const uint32_t distance = (peer_idx + num_ranks - rank_idx) % num_ranks;
                             if (std::min(distance, num_ranks - distance) > num_extra_channels / 2 and
                                 not (num_extra_channels % 2 != 0 and distance == num_ranks / 2))
                                 continue;
                         } else {
-                            // 按 host 排成等长块，跨机 XOR 从 ranks_per_host 开始，两端选择一致。
                             const uint32_t peer_delta = rank_slots[rank_idx] ^ rank_slots[peer_idx];
                             if (peer_delta >= ranks_per_host + num_extra_channels)
                                 continue;
@@ -183,14 +176,12 @@ struct UrmaChannels {
                         name += "/lane" + std::to_string(lane);
                     DJ_HOST_ASSERT(name.size() <= HCOMM_CHANNEL_NAME_MAX_LEN);
                     auto& desc = descs[channel_idx];
-                    desc.remoteEndpoint = num_lanes == 1 ? peers[0][peer_slot].dstEndpointDesc :
-                        remote[peer_idx * num_lanes + lane].descriptor;
+                    desc.remoteEndpoint = remote[peer_idx * num_lanes + lane].descriptor;
                     desc.notifyNum = 3;
                     desc.memHandles = &memories[lane];
                     desc.memHandleNum = 1;
                     desc.role = rank_idx < peer_idx ? HCOMM_SOCKET_ROLE_SERVER : HCOMM_SOCKET_ROLE_CLIENT;
-                    desc.port = num_lanes == 1 ? ports[std::min(rank_idx, peer_idx)] :
-                        (rank_idx < peer_idx ? local[lane].port : remote[peer_idx * num_lanes + lane].port);
+                    desc.port = (rank_idx < peer_idx ? local[lane].port : remote[peer_idx * num_lanes + lane].port);
                     desc.channelName = name.c_str();
                     ++ channel_idx;
                 }
@@ -220,7 +211,8 @@ struct UrmaChannels {
         }
         static_assert(sizeof(ChannelHandle) == sizeof(uint64_t));
         // Each lane retains the original owner SQ table followed by the peer table.
-        std::vector<ChannelHandle> table(num_lanes * (num_jetties + num_ranks));
+        std::vector<ChannelHandle> table(num_lanes * (num_jetties + num_ranks) + 1);
+        std::memcpy(&table.back(), &combine_peer_mask, sizeof(combine_peer_mask));
         for (uint32_t lane = 0; lane < num_lanes; ++lane) {
             const auto lane_channels = channels.begin() + lane * num_channels;
             const auto lane_table = table.begin() + urma::combine_lane_table_offset(lane, num_jetties, num_ranks);

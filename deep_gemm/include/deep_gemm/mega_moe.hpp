@@ -1559,7 +1559,6 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         uint32_t src_first_rank = 0, src_prefix = 0, src_count = 0;
     };
     DispatchPullState pull{.m_idx_in_block = core_idx, .expert = {.rank_idx = rank_idx}};
-    bool first_pull_mte_only = true;
     // Spans can cross scheduler turns. Only the final store of the unit needs a fence.
     int64_t dispatch_start = 0, swiglu_start = 0, combine_start = 0;
     uint32_t dispatch_rows = 0, dispatch_pairs = 0, combine_rows = 0;
@@ -1656,18 +1655,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             __gm__ uint8_t* inbox_token = nullptr;
 #if DEEP_GEMM_COMBINE_URMA
             if constexpr (kWorkspace.dispatch_urma_write) {
-                inbox_input = jetty.has_peer(src_rank_idx);
+                inbox_input = true;
                 if (inbox_input) {
                     const uint64_t directory = active_bank * kWorkspace.dispatch_storage.experts +
                         uint64_t{src_rank_idx} * (kWorkspace.dispatch_storage.experts / kConfig.num_ranks) + pull.expert.local_expert_idx;
                     const uint32_t packet_prefix = asc_load_dev(kWorkspace.dispatch_inbox_packet_prefix.get_ptr(buffer, directory));
                     const uint32_t chunk = src_slot_idx / layout::kDispatchChunkRows;
-                    if constexpr (kPrioritizeFirstPull) {
-                        // Release ordinary sends as soon as this block needs a
-                        // non-prefix packet; no separate source-count scan.
-                        if (pull.pool_block_idx == 0 and not layout::dispatch_mte_prefix(pull.expert.local_expert_idx, chunk))
-                            first_pull_mte_only = false;
-                    }
                     const uint64_t packet_idx = uint64_t{src_rank_idx} * kWorkspace.dispatch_packets_per_source + packet_prefix + chunk;
                     inbox_token = kWorkspace.dispatch_inbox.get_ptr(buffer, packet_idx * kWorkspace.dispatch_packet_bytes +
                         uint64_t{src_slot_idx % layout::kDispatchChunkRows} * kWorkspace.dispatch_token_stride);
@@ -1858,13 +1851,14 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     uint32_t dispatch_expert = kWorkspace.dispatch_urma_write ? core_idx : kConfig.num_experts;
     uint32_t dispatch_row = 0, dispatch_prefix_index = core_idx, dispatch_urma_index = core_idx;
     bool dispatch_prefix_phase = true;
+    bool dispatch_send_done = not kWorkspace.dispatch_urma_write;
     bool dispatch_trace_started = false;
     uint32_t dispatch_source_trace = MAX_DYNAMIC_ITER, dispatch_peer_trace = MAX_DYNAMIC_ITER;
-    const auto advance_dispatch_send = [&](bool prefix_only = false) __aicore__ {
+    const auto advance_dispatch_send = [&]() __aicore__ {
+        if (dispatch_send_done) return false;
 #if DEEP_GEMM_COMBINE_URMA
         if constexpr (kWorkspace.dispatch_urma_write) {
             constexpr uint32_t experts_per_rank = kConfig.num_experts / kConfig.num_ranks;
-            constexpr uint32_t warm_experts = experts_per_rank < 2 ? experts_per_rank : 2;
             const auto next_expert = [&]() __aicore__ {
                 if constexpr (kPrioritizeFirstPull) {
                     if (dispatch_prefix_phase) {
@@ -1878,28 +1872,46 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             };
             while (true) {
                 if constexpr (kPrioritizeFirstPull) {
-                    if (dispatch_prefix_phase)
-                        dispatch_expert = dispatch_prefix_index < kConfig.num_ranks * warm_experts
-                            ? layout::dispatch_mte_expert(dispatch_prefix_index, experts_per_rank) : kConfig.num_experts;
+                    if (dispatch_prefix_phase) {
+                        const uint32_t peer = dispatch_prefix_index / 2;
+                        const uint32_t wanted = dispatch_prefix_index % 2;
+                        dispatch_expert = kConfig.num_experts;
+                        if (peer < kConfig.num_ranks) {
+                            for (uint32_t e = 0; e < experts_per_rank; ++e) {
+                                const uint32_t expert = peer * experts_per_rank + e;
+                                if (asc_load_dev(kWorkspace.dispatch_source_epoch.get_ptr(buffer, expert)) != current_epoch)
+                                    return false;
+                                asc_sync_data_barrier(DSB_DDR);
+                                const uint32_t prefix = asc_load_dev(kWorkspace.dispatch_source_packet_prefix.get_ptr(buffer, expert));
+                                const uint32_t rows = asc_load_dev(kWorkspace.dispatch_source_rows.get_ptr(buffer, expert));
+                                const uint32_t chunks = layout::dispatch_chunk_count(rows);
+                                if (wanted >= prefix and wanted - prefix < chunks) {
+                                    dispatch_expert = expert;
+                                    dispatch_row = (wanted - prefix) * layout::kDispatchChunkRows;
+                                    break;
+                                }
+                            }
+                        }
+                        if (dispatch_expert == kConfig.num_experts and dispatch_prefix_index < 2 * kConfig.num_ranks) {
+                            next_expert();
+                            continue;
+                        }
+                    }
                     else
                         dispatch_expert = dispatch_urma_index < kConfig.num_experts
                             ? layout::dispatch_urma_expert(dispatch_urma_index, kConfig.num_ranks, experts_per_rank) : kConfig.num_experts;
                 }
-                if (prefix_only and not dispatch_prefix_phase)
-                    break;
                 if (dispatch_expert >= kConfig.num_experts) {
-                    if (not dispatch_prefix_phase)
+                    if (not dispatch_prefix_phase) {
+                        dispatch_send_done = true;
                         break;
+                    }
                     dispatch_prefix_phase = false;
                     dispatch_expert = core_idx;
                     continue;
                 }
-                const uint32_t local_expert = dispatch_expert % experts_per_rank;
                 const uint32_t peer = dispatch_expert / experts_per_rank;
-                if (not jetty.has_peer(peer) or (dispatch_prefix_phase and local_expert >= 2)) {
-                    next_expert();
-                    continue;
-                }
+                assert(peer == rank_idx or jetty.has_dispatch_peer(peer));
                 if constexpr (kTimer) {
                     if (not dispatch_trace_started) {
                         dispatch_source_trace = timer.begin_send(AIV_DISPATCH_SOURCE_WAIT);
@@ -1910,17 +1922,20 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     return false;
                 asc_sync_data_barrier(DSB_DDR);
                 const uint32_t total = asc_load_dev(kWorkspace.dispatch_source_rows.get_ptr(buffer, dispatch_expert));
-                if (not dispatch_prefix_phase and local_expert < 2 and dispatch_row == 0)
-                    dispatch_row = min(layout::kDispatchChunkRows, total);
+                const uint32_t packet_prefix = asc_load_dev(kWorkspace.dispatch_source_packet_prefix.get_ptr(buffer, dispatch_expert));
+                if (not dispatch_prefix_phase and dispatch_row == 0) {
+                    const uint32_t warm = layout::dispatch_warm_chunks(packet_prefix, layout::dispatch_chunk_count(total));
+                    dispatch_row = min(warm * layout::kDispatchChunkRows, total);
+                }
                 if constexpr (kTimer) {
                     // End is when AIV1 observes ready, not the producer's publication timestamp.
                     timer.finish_send(AIV_DISPATCH_SOURCE_WAIT, dispatch_source_trace, dispatch_expert,
                                       dispatch_row / layout::kDispatchChunkRows, peer,
                                       min(layout::kDispatchChunkRows, total - dispatch_row),
-                                      layout::dispatch_mte_prefix(local_expert, dispatch_row / layout::kDispatchChunkRows));
+                                      layout::dispatch_mte_send(peer, rank_idx, packet_prefix, dispatch_row / layout::kDispatchChunkRows));
                     dispatch_source_trace = MAX_DYNAMIC_ITER;
                 }
-                if (dispatch_row == total or (dispatch_prefix_phase and dispatch_row != 0)) {
+                if (dispatch_row == total) {
                     next_expert();
                     dispatch_row = 0;
                     if constexpr (kTimer)
@@ -1936,8 +1951,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 }
                 const uint32_t count = min(layout::kDispatchChunkRows, total - dispatch_row);
                 const uint32_t chunk = dispatch_row / layout::kDispatchChunkRows;
-                const bool mte_prefix = layout::dispatch_mte_prefix(dispatch_expert % experts_per_rank, chunk);
-                const uint32_t packet_prefix = asc_load_dev(kWorkspace.dispatch_source_packet_prefix.get_ptr(buffer, dispatch_expert));
+                const bool mte_prefix = layout::dispatch_mte_send(peer, rank_idx, packet_prefix, chunk);
                 const uint64_t remote_packet = uint64_t{rank_idx} * kWorkspace.dispatch_packets_per_source + packet_prefix + chunk;
                 uint32_t dispatch_pack_trace = 0;
                 if constexpr (kTimer) {
@@ -1990,9 +2004,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     if constexpr (kTimer)
                         timer.finish_send(AIV_DISPATCH_WRITE_ISSUE, dispatch_barrier_trace, dispatch_expert,
                                           chunk, peer, count, true);
-                    dispatch_row += count;
-                    if constexpr (kTimer)
-                        dispatch_trace_started = dispatch_row == total or dispatch_prefix_phase;
+                    if (dispatch_prefix_phase) {
+                        next_expert();
+                        dispatch_row = 0;
+                    } else {
+                        dispatch_row += count;
+                    }
+                    dispatch_trace_started = false;
                     return true;
                 }
 
@@ -2468,43 +2486,17 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         if (not kLowLatency and metadata_ready)
             advance_combine_completion();
 
-        bool first_pull_advanced = false, defer_regular_work = false;
         bool dispatch_progressed = false;
-        if constexpr (kPrioritizeFirstPull) {
-            // Observe counts even while shared epilogue is deferred. Empty
-            // ranks must not enter an unchecked ExpertCursor traversal.
-            if (not metadata_ready and
-                asc_load_dev(kWorkspace.progress.metadata_ready.get_ptr(buffer, core_idx)) == layout::kMetadataComplete) {
-                asc_sync_data_barrier(DSB_DDR);
-                num_routed_m_blocks = asc_load_dev(routed_m_block_count_ptr) & layout::kCountValueMask;
-                metadata_ready = true;
-            }
-            const bool first_pull_pending = pull.pool_block_idx == 0 and (not metadata_ready or num_routed_m_blocks > 0);
-            if (dispatch_prefix_phase or first_pull_pending) {
-                // Keep the prefix's MTE3 drain clear of shared SwiGLU stores.
-                // Warm sends remain enabled so receivers can make progress.
-                dispatch_progressed = advance_dispatch_send(true);
-                if (first_pull_pending) {
-                    advance_dispatch_pull();
-                    first_pull_advanced = true;
-                }
-                defer_regular_work = dispatch_prefix_phase or
-                    (first_pull_pending and pull.pool_block_idx == 0 and first_pull_mte_only);
+        if constexpr (kWorkspace.dispatch_urma_write) {
+            // A core submits all owned packets before reading inbox payload or
+            // scheduling SwiGLU. Queue credits may retire WRITEs locally.
+            dispatch_progressed = advance_dispatch_send();
+            if (not dispatch_send_done) {
+                if (not dispatch_progressed) comm::backoff(64u);
+                return false;
             }
         }
-        if (not defer_regular_work) {
-            if constexpr (kPrioritizeFirstPull) {
-                // Fill the next compute wave before another packet or epilogue
-                // consumes this turn. A blocked pull still allows both to run.
-                if (not first_pull_advanced and metadata_ready and pull.pool_block_idx < num_routed_m_blocks) {
-                    advance_dispatch_pull();
-                    first_pull_advanced = true;
-                }
-            }
-            advance_epilogue(not kLowLatency);
-            if (not dispatch_progressed)
-                dispatch_progressed = advance_dispatch_send();
-        }
+        advance_epilogue(not kLowLatency);
 
         if constexpr (kConfig.pod_union_phases) {
             if (metadata_ready and not phase0_released and pull.pool_block_idx == phase0_blocks and push.pool_block_idx == phase0_blocks) {
@@ -2538,8 +2530,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
         // Advance pull and push independently of epilogue readiness
         // Prefix-ready experts can fill the first compute wave before metadata fully retires.
-        if (not first_pull_advanced and ((metadata_ready and pull.pool_block_idx < pull_limit) or
-            (not kConfig.pod_union_phases and not kConfig.pod_union_fixed_m and not metadata_ready and kLowLatency and pull.pool_block_idx < num_first_wave_blocks)))
+        if ((metadata_ready and pull.pool_block_idx < pull_limit) or
+            (not kConfig.pod_union_phases and not kConfig.pod_union_fixed_m and not metadata_ready and kLowLatency and pull.pool_block_idx < num_first_wave_blocks))
             advance_dispatch_pull();
         // D1 的最后一笔 pull 提交后立刻冻结 C1，先排空再进入 D2。
         if (metadata_ready and push.pool_block_idx < push_limit and
