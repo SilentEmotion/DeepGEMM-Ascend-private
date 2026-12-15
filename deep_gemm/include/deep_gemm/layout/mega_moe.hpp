@@ -29,26 +29,30 @@ constexpr uint32_t kJettyCacheBytesPerCore = 3200;
 // SIMT threads per metadata VF
 constexpr uint32_t kNumDispatchThreads = 512;
 constexpr uint32_t kDispatchChunkRows = 16;
+constexpr uint32_t kNumDispatchCountsPerSector = kL2SectorBytes / sizeof(uint32_t);
+constexpr uint32_t kDispatchReadyRowBits = 8;
+static_assert(kDispatchChunkRows < (1u << kDispatchReadyRowBits));
 
-// Initial fast-start trial settings; packet geometry and queue ownership stay fixed.
-#ifndef DEEP_GEMM_DISPATCH_FAST_PRE_PACKETS
-#define DEEP_GEMM_DISPATCH_FAST_PRE_PACKETS 8
+// Fast-start MTE token budget per target rank (local_expert 0 first, spilling to 1, 2, ...).
+#ifndef DEEP_GEMM_DISPATCH_FAST_MTE_TOKENS
+#define DEEP_GEMM_DISPATCH_FAST_MTE_TOKENS 6
 #endif
-#ifndef DEEP_GEMM_DISPATCH_FAST_SEND_CORES
-#define DEEP_GEMM_DISPATCH_FAST_SEND_CORES 32
-#endif
-#ifndef DEEP_GEMM_DISPATCH_FAST_EXPERTS
-#define DEEP_GEMM_DISPATCH_FAST_EXPERTS 1
-#endif
-#ifndef DEEP_GEMM_DISPATCH_FAST_CHUNKS
-#define DEEP_GEMM_DISPATCH_FAST_CHUNKS 1
-#endif
-constexpr uint32_t kDispatchFastPrePackets = DEEP_GEMM_DISPATCH_FAST_PRE_PACKETS;
-constexpr uint32_t kDispatchFastSendCores = DEEP_GEMM_DISPATCH_FAST_SEND_CORES;
-constexpr uint32_t kDispatchFastExperts = DEEP_GEMM_DISPATCH_FAST_EXPERTS;
-constexpr uint32_t kDispatchFastChunks = DEEP_GEMM_DISPATCH_FAST_CHUNKS;
-static_assert(kDispatchFastSendCores > 0 and kDispatchFastSendCores <= kNumAICores);
-static_assert(kDispatchFastExperts > 0 and kDispatchFastChunks > 0);
+constexpr uint32_t kDispatchFastMteTokens = DEEP_GEMM_DISPATCH_FAST_MTE_TOKENS;
+static_assert(kDispatchFastMteTokens <= kDispatchChunkRows);
+
+__aicore__ constexpr __attribute__((always_inline)) uint64_t pack_dispatch_ready(uint64_t epoch, uint32_t ready_rows) {
+    return (epoch << kDispatchReadyRowBits) | static_cast<uint64_t>(ready_rows);
+}
+
+__aicore__ constexpr __attribute__((always_inline)) uint64_t dispatch_row_bytes(uint32_t hidden) {
+    return static_cast<uint64_t>(hidden) + static_cast<uint64_t>(hidden / MX_SF_DIVISOR) * sizeof(uint16_t);
+}
+
+__aicore__ constexpr __attribute__((always_inline)) uint32_t dispatch_metadata_cores(uint32_t num_ranks, uint32_t num_experts) {
+    const uint32_t count_cores = (num_experts + kNumDispatchCountsPerSector - 1) / kNumDispatchCountsPerSector;
+    const uint32_t route_cores = num_ranks > count_cores ? num_ranks : count_cores;
+    return route_cores < kNumAICores ? route_cores : kNumAICores;
+}
 
 // Packed count: arrivals [31:24], value [23:0]
 constexpr uint32_t kCountArrivalBit = 1u << 24;
@@ -403,17 +407,15 @@ public:
     DispatchStorage dispatch_storage;
     uint64_t dispatch_next_offset = dispatch_urma_write ? dispatch_storage.base : next_offset;
     const uint32_t dispatch_chunks_per_expert = ceil_div(dispatch_storage.capacity, kDispatchChunkRows);
-    // Each fixed-capacity slot stores epoch at byte 0, X at byte 32,
-    // and scales at byte 32 + actual_rows * hidden.
+    // Each fixed-capacity slot stores ready value at byte 0, and up to 16
+    // row-interleaved [FP8 X | int16 SF] rows starting at byte 32.
     const uint64_t dispatch_packet_bytes = aligned(uint64_t{32} + kDispatchChunkRows *
-        (dispatch_storage.hidden + static_cast<uint64_t>(dispatch_storage.hidden / MX_SF_DIVISOR) * sizeof(int16_t)), uint64_t{32});
+        dispatch_row_bytes(dispatch_storage.hidden), uint64_t{32});
     const uint64_t dispatch_packet_count = dispatch_urma_write
         ? static_cast<uint64_t>(dispatch_storage.experts) * dispatch_chunks_per_expert : 0;
-    Buffer<uint64_t, kL2SectorBytes> dispatch_source_epoch{
-        dispatch_next_offset, dispatch_urma_write ? dispatch_storage.experts : 0u, dispatch_urma_write ? kL2SectorBytes : 1};
     Buffer<uint32_t> dispatch_source_rows{
         dispatch_next_offset, dispatch_urma_write ? dispatch_storage.experts : 0u, dispatch_urma_write ? kL2SectorBytes : 1};
-    // Local epochs coordinate route publication with a bounded AIV1 pre-submit phase.
+    // Local epochs coordinate per-core route publication with AIV1 fast-start MTE sends.
     // Keep these in root storage so sequential views use the same control addresses.
     Buffer<uint64_t, kL2SectorBytes> dispatch_routes_ready{
         dispatch_next_offset, dispatch_urma_write ? kNumAICores : 0u};

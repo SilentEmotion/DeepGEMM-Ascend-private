@@ -130,18 +130,36 @@ constexpr auto kWriteThroughShare = static_cast<asc_store_l2_cache_mode>(12);
 template <const auto& kWorkspace>
 struct CombineReduceState {
     static constexpr uint32_t kNumBitsPerWord = sizeof(uint32_t) * 8;
+    static constexpr uint32_t kMaskWords = ceil_div(kWorkspace.config.num_max_tokens_per_rank, kNumAIVs * kNumBitsPerWord);
+
+    struct Uninit {};
 
     // Resume at a channel boundary
-    uint32_t token_idx, channel_idx = 0, stage_idx = 0;
+    uint32_t token_idx, channel_idx, stage_idx;
     uint32_t num_remaining_tokens;
 
-    bool shared_output_ready = false;
-    uint32_t blocking_rank_idx = 0;
-    uint64_t active_routed_mask = 0;
-    uint64_t combine_ready_prefix[kWorkspace.config.num_ranks]{};
+    bool shared_output_ready;
+    uint32_t blocking_rank_idx;
+    uint64_t active_routed_mask;
+    uint64_t combine_ready_prefix[kWorkspace.config.num_ranks];
 
     // One bit per owned token, strided by the AIV count
-    uint32_t reduced_token_mask[ceil_div(kWorkspace.config.num_max_tokens_per_rank, kNumAIVs * kNumBitsPerWord)]{};
+    uint32_t reduced_token_mask[kMaskWords];
+
+    __aicore__ explicit CombineReduceState(Uninit) {}
+    __aicore__ void init(uint32_t tok, uint32_t rem) {
+        token_idx = tok;
+        channel_idx = 0;
+        stage_idx = 0;
+        num_remaining_tokens = rem;
+        shared_output_ready = false;
+        blocking_rank_idx = 0;
+        active_routed_mask = 0;
+        for (uint32_t i = 0; i < kWorkspace.config.num_ranks; ++i)
+            combine_ready_prefix[i] = 0;
+        for (uint32_t i = 0; i < kMaskWords; ++i)
+            reduced_token_mask[i] = 0;
+    }
 };
 
 // Use the remaining UB for reduce stages, rounded down to whole vectors
@@ -1445,20 +1463,20 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     constexpr uint32_t wqe_addr = aligned(jetty_state_addr + static_cast<uint32_t>(sizeof(JettyState)), uint32_t{64});
     static_assert(aligned(static_cast<uint32_t>(sizeof(JettyState)), kDataBlockBytes) <= layout::kJettyCacheBytesPerCore);
     static_assert(wqe_addr + (kCombineWqeRows + 1) * urma::kNumWQEBBBytes <= UBSizeBytes);
-    constexpr ub_ptr<uint32_t> ub_dispatch_counts(1,
-        kWorkspace.dispatch_urma_write ? aligned(kConfig.num_experts, uint32_t{8}) : 0u,
-        aligned(wqe_addr + (kCombineWqeRows + 1) * urma::kNumWQEBBBytes, uint32_t{32}));
-    static_assert(ub_dispatch_counts.offset(1) <= UBSizeBytes, "AIV1 Dispatch counts UB overflow");
     auto jetty_state = reinterpret_cast<__ubuf__ JettyState*>(static_cast<uint64_t>(jetty_state_addr));
     const auto jetty_cache_gm = kWorkspace.urma_jetty_cache.get_ptr(buffer, static_cast<uint64_t>(core_idx) * layout::kJettyCacheBytesPerCore);
+    // Defer Jetty::init() past fast-start MTE sends when dispatch_urma_write is enabled.
     urma::Jetty<kConfig.num_ranks, 1, kCombineWqeRows + 1, kCombineWqeDone> jetty(
-        jetty_state, ub_ptr<uint64_t>(1, 1, wqe_addr).ptr(), urma_channels, rank_idx, core_idx, jetty_cache_gm);
+        jetty_state, ub_ptr<uint64_t>(1, 1, wqe_addr).ptr(), rank_idx);
+    if constexpr (not kWorkspace.dispatch_urma_write) {
+        jetty.init(urma_channels, core_idx, jetty_cache_gm);
+        assert(jetty_state->completed == jetty_state->completions);
+    }
     const uint32_t wqes_per_doorbell = kPackedCombine ? (num_tokens <= 256 ? 1u : 2u)
                                                       : (num_tokens > 256 ? 32u : kCombineWqeRows);
     const uint32_t overlap_rows = num_tokens <= 128 ? 1u : (num_tokens <= 256 ? 4u : 16u);
     uint32_t sent_rows = 0;
     bool has_unsignaled = false;
-    assert(jetty_state->completed == jetty_state->completions);
     const auto retire_urma = [&]() __aicore__ {
         comm::wait_until([&]() __aicore__ { return jetty.poll() == jetty_state->completions; },
                          [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
@@ -1503,7 +1521,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     bool metadata_ready = false;
     const auto routed_m_block_count_ptr = kWorkspace.routed_m_block_count.get_ptr(buffer);
 
+#if DEEP_GEMM_COMBINE_URMA
+    if constexpr (not kWorkspace.dispatch_urma_write)
+        wait<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
+#else
     wait<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
+#endif
     const auto publish_block_progress = [&](layout::ProgressStage stage, uint32_t slot_idx) __aicore__ {
         const auto progress = kWorkspace.progress.blocks.get_ptr(buffer, kConfig.get_progress_idx(stage, slot_idx, core_idx % layout::kNumProgressShards, kWorkspace.num_max_progress_blocks));
         // FIX has retired; only the other stages need to follow MTE3 stores.
@@ -1558,8 +1581,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     };
 
     const auto prefix_dispatch = [&]() __aicore__ {
-        return kPackedCombine or (kWorkspace.dispatch_urma_write and
-            pull.expert.local_expert_idx < layout::kDispatchFastExperts);
+        return kPackedCombine or kWorkspace.dispatch_urma_write;
     };
 
     // Burst the initial routed pull in low-latency mode
@@ -1637,21 +1659,19 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 : first_src - peer_begin;
             bool inbox_input = false;
             __gm__ uint8_t* inbox_packet = nullptr;
-            uint32_t inbox_rows = 0;
 #if DEEP_GEMM_COMBINE_URMA
             if constexpr (kWorkspace.dispatch_urma_write) {
                 inbox_input = src_rank_idx != rank_idx;
                 if (inbox_input) {
+                    const uint32_t chunk_row = src_slot_idx % layout::kDispatchChunkRows;
                     const uint64_t packet_idx = (static_cast<uint64_t>(src_rank_idx) *
                         (kConfig.num_experts / kConfig.num_ranks) + pull.expert.local_expert_idx) *
                         kWorkspace.dispatch_chunks_per_expert + src_slot_idx / layout::kDispatchChunkRows;
-                    if (asc_load_dev(kWorkspace.dispatch_ready.get_ptr(buffer, packet_idx)) != current_epoch)
+                    if (asc_load_dev(kWorkspace.dispatch_ready.get_ptr(buffer, packet_idx)) <
+                        layout::pack_dispatch_ready(current_epoch, chunk_row + 1))
                         return;
                     asc_sync_data_barrier(DSB_DDR);
                     inbox_packet = kWorkspace.dispatch_inbox.get_ptr(buffer, packet_idx * kWorkspace.dispatch_packet_bytes);
-                    const uint32_t source_begin = src_rank_idx == 0 ? 0 : pull.src_m_end[src_rank_idx - 1];
-                    inbox_rows = min(layout::kDispatchChunkRows, pull.src_m_end[src_rank_idx] - source_begin -
-                        src_slot_idx / layout::kDispatchChunkRows * layout::kDispatchChunkRows);
                 }
             }
 #endif
@@ -1738,9 +1758,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if constexpr (kWorkspace.dispatch_urma_write) {
                 if (inbox_input) {
                     const uint32_t row = src_slot_idx % layout::kDispatchChunkRows;
-                    token_input = reinterpret_cast<__gm__ float8_e4m3_t*>(inbox_packet + 32) + uint64_t{row} * kConfig.hidden;
-                    scale_input = reinterpret_cast<__gm__ int16_t*>(inbox_packet + 32 + uint64_t{inbox_rows} * kConfig.hidden) +
-                        uint64_t{row} * kConfig.num_input_sf_pairs;
+                    const auto row_ptr = inbox_packet + 32 + uint64_t{row} * layout::dispatch_row_bytes(kConfig.hidden);
+                    token_input = reinterpret_cast<__gm__ float8_e4m3_t*>(row_ptr);
+                    scale_input = reinterpret_cast<__gm__ int16_t*>(row_ptr + kConfig.hidden);
                 }
             }
             copy_gm_to_ub(ub_pull_token[stage_idx],
@@ -1823,16 +1843,51 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         }
     };
 
-    // All owners replay the same immutable, compact packet order from local counts.
-    uint32_t dispatch_expert = kWorkspace.dispatch_urma_write ? 0u : kConfig.num_experts;
-    uint32_t dispatch_row = 0, dispatch_local_expert = 0, dispatch_chunk = 0, dispatch_peer_visit = 0;
-    uint64_t dispatch_task = 0;
-    uint32_t dispatch_expert_chunks = ~0u;
-    uint32_t fast_packets = 0, fast_rows = 0;
-    uint64_t fast_bytes = 0;
-    if constexpr (kWorkspace.dispatch_urma_write)
-        timer.fast_counts(0, 0, 0);
-    bool dispatch_candidate_phase = true, dispatch_routes_ready = false, dispatch_released = false;
+    // Strategy B (full static ownership): each AIV1[core_idx] pairs 1-to-1 with AIV0[core_idx].
+#if DEEP_GEMM_COMBINE_URMA
+    constexpr uint64_t kDispatchRowBytes = layout::dispatch_row_bytes(kConfig.hidden);
+    constexpr uint32_t kDispatchMetadataCores = layout::dispatch_metadata_cores(kConfig.num_ranks, kConfig.num_experts);
+    constexpr uint32_t kDispatchExpertsPerRank = kConfig.num_experts / kConfig.num_ranks;
+    constexpr uint32_t kMaxOwnedExperts = layout::kNumDispatchCountsPerSector;
+    const bool owns_dispatch = kWorkspace.dispatch_urma_write and core_idx < kDispatchMetadataCores;
+    const uint32_t owned_expert_begin = owns_dispatch ? core_idx * kConfig.num_experts / kDispatchMetadataCores : 0u;
+    const uint32_t owned_expert_end = owns_dispatch ? (core_idx + 1) * kConfig.num_experts / kDispatchMetadataCores : 0u;
+    const uint32_t num_owned_experts = owned_expert_end - owned_expert_begin;
+    const uint32_t owned_rank_begin = owns_dispatch ? owned_expert_begin / kDispatchExpertsPerRank : 0u;
+    const uint32_t owned_rank_end = owns_dispatch ? ceil_div(owned_expert_end, kDispatchExpertsPerRank) : 0u;
+    const uint32_t num_owned_ranks = owned_rank_end - owned_rank_begin;
+
+    uint32_t dispatch_total_rows[kWorkspace.dispatch_urma_write ? kMaxOwnedExperts : 1]{};
+    uint32_t dispatch_sent_rows[kWorkspace.dispatch_urma_write ? kMaxOwnedExperts : 1]{};
+    uint32_t mte_pack_stage = 0;
+    const auto mte_write_dispatch_rows = [&](__gm__ uint8_t* dst_packet_payload, __gm__ uint32_t* routes,
+                                             uint32_t row_offset_in_chunk, uint32_t count,
+                                             asc_store_l2_cache_mode store_mode) __aicore__ {
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t stage_idx = mte_pack_stage;
+            mte_pack_stage = (mte_pack_stage + 1 == kNumPullStages) ? 0u : mte_pack_stage + 1u;
+            wait<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx);
+            const uint32_t token = asc_load_dev(routes + i) / kConfig.num_topk;
+            copy_gm_to_ub(ub_pull_token[stage_idx],
+                          kWorkspace.input.acts.data.get_ptr(buffer, uint64_t{token} * kConfig.hidden),
+                          kConfig.hidden, asc_load_l2_cache_mode::NOTALLOC_KEEP);
+            copy_gm_to_ub(ub_pull_sf[stage_idx].ptr(),
+                          kWorkspace.input.acts.sf.get_ptr(buffer, uint64_t{token} * kConfig.num_input_sf_pairs),
+                          1, kConfig.num_input_sf_pairs, kConfig.num_input_sf_pairs * sizeof(int16_t),
+                          asc_load_l2_cache_mode::NOTALLOC_KEEP);
+            notify<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
+            wait<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
+            const auto row_dst = dst_packet_payload + uint64_t{row_offset_in_chunk + i} * kDispatchRowBytes;
+            copy_ub_to_gm(reinterpret_cast<__gm__ float8_e4m3_t*>(row_dst),
+                          ub_pull_token[stage_idx].ptr(), 1, kConfig.hidden, kConfig.hidden, store_mode);
+            copy_ub_to_gm(reinterpret_cast<__gm__ int16_t*>(row_dst + kConfig.hidden),
+                          ub_pull_sf[stage_idx].ptr(), 1, kConfig.num_input_sf_pairs,
+                          kConfig.num_input_sf_pairs * sizeof(int16_t), store_mode);
+            notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx);
+        }
+    };
+
+    bool dispatch_released = false;
     const auto release_dispatch_metadata = [&]() __aicore__ {
         if constexpr (kWorkspace.dispatch_urma_write) {
             if (not dispatch_released) {
@@ -1843,184 +1898,202 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             }
         }
     };
+
+    // Dedicated fast-start MTE pre-loop: overlaps ub_offsets DMA with paired AIV0 scan,
+    // bypasses Jetty init, epilogue, pull probes, and 32-core barriers.
+    if constexpr (kWorkspace.dispatch_urma_write) {
+        timer.fast_counts(0, 0, 0);
+        if (owns_dispatch) {
+            const auto routes_ready_ptr = kWorkspace.dispatch_routes_ready.get_ptr(buffer, core_idx);
+            comm::wait_until([&]() __aicore__ {
+                return asc_load_dev(routes_ready_ptr) == current_epoch;
+            }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+            asc_sync_data_barrier(DSB_DDR);
+            timer.fast_mark(FAST_ROUTES_READY);
+        }
+        wait<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
+        if (owns_dispatch) {
+            for (uint32_t i = 0; i < num_owned_experts; ++i)
+                dispatch_total_rows[i] = asc_load_dev(kWorkspace.dispatch_source_rows.get_ptr(buffer, owned_expert_begin + i));
+
+            if constexpr (layout::kDispatchFastMteTokens > 0) {
+                struct FastReadyEntry {
+                    __gm__ uint64_t* ready_ptr;
+                    uint64_t ready_val;
+                };
+                FastReadyEntry fast_ready_list[kMaxOwnedExperts];
+                uint32_t num_fast_ready = 0;
+                uint32_t fast_packets = 0, fast_rows = 0;
+                uint64_t fast_bytes = 0;
+
+                for (uint32_t r_step = 0; r_step < num_owned_ranks; ++r_step) {
+                    const uint32_t peer = owned_rank_begin + (r_step + rank_idx) % num_owned_ranks;
+                    if (peer == rank_idx)
+                        continue;
+                    const uint32_t peer_exp_begin = owned_expert_begin > peer * kDispatchExpertsPerRank
+                        ? owned_expert_begin : peer * kDispatchExpertsPerRank;
+                    const uint32_t peer_exp_end = owned_expert_end < (peer + 1) * kDispatchExpertsPerRank
+                        ? owned_expert_end : (peer + 1) * kDispatchExpertsPerRank;
+                    bool peer_has_tokens = false;
+                    for (uint32_t exp = peer_exp_begin; exp < peer_exp_end; ++exp)
+                        peer_has_tokens |= dispatch_total_rows[exp - owned_expert_begin] != 0;
+                    if (not peer_has_tokens)
+                        continue;
+
+                    const auto peer_base = layout::SymBuffer::map(buffer, peer, ub_offsets.ptr());
+                    if (asc_load_dev(&kWorkspace.retired.get_ptr(peer_base)->epoch) < current_epoch - 1)
+                        continue;
+
+                    uint32_t rem = layout::kDispatchFastMteTokens;
+                    for (uint32_t exp = peer_exp_begin; exp < peer_exp_end and rem > 0; ++exp) {
+                        const uint32_t local_idx = exp - owned_expert_begin;
+                        const uint32_t total = dispatch_total_rows[local_idx];
+                        if (total == 0)
+                            continue;
+                        const uint32_t take = min(rem, total);
+                        const uint32_t local_expert = exp - peer * kDispatchExpertsPerRank;
+                        const uint64_t remote_packet = (uint64_t{rank_idx} * kDispatchExpertsPerRank + local_expert) *
+                            kWorkspace.dispatch_chunks_per_expert;
+                        const auto remote_payload = kWorkspace.dispatch_inbox.get_ptr(peer_base,
+                            remote_packet * kWorkspace.dispatch_packet_bytes + 32);
+                        const auto routes = kWorkspace.expert_token_topk_idx.get_ptr(buffer,
+                            uint64_t{exp} * kConfig.num_src_slots_per_expert);
+                        if (fast_packets == 0)
+                            timer.fast_mark(FAST_FIRST_ISSUE_BEGIN);
+                        mte_write_dispatch_rows(remote_payload, routes, 0, take,
+                                                asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+                        dispatch_sent_rows[local_idx] = take;
+                        fast_ready_list[num_fast_ready++] = {
+                            kWorkspace.dispatch_ready.get_ptr(peer_base, remote_packet),
+                            layout::pack_dispatch_ready(current_epoch, take)
+                        };
+                        rem -= take;
+                        ++fast_packets;
+                        fast_rows += take;
+                        fast_bytes += uint64_t{take} * kDispatchRowBytes;
+                    }
+                }
+                if (num_fast_ready > 0) {
+                    wait_for_stores();
+                    asc_sync_data_barrier(DSB_DDR);
+                    for (uint32_t i = 0; i < num_fast_ready; ++i)
+                        asc_store_dev(fast_ready_list[i].ready_ptr, fast_ready_list[i].ready_val);
+                    timer.fast_mark(FAST_FIRST_ISSUE_END);
+                    timer.fast_counts(fast_packets, fast_rows, fast_bytes);
+                }
+            }
+        }
+        release_dispatch_metadata();
+        jetty.init(urma_channels, core_idx, jetty_cache_gm);
+        assert(jetty_state->completed == jetty_state->completions);
+    }
+
+    bool dispatch_done = not owns_dispatch;
+    uint32_t reg_local_expert = 0, reg_chunk = 0, reg_rank_step = 0;
+    uint32_t reg_expert_chunks = ~0u;
+#else
+    const bool dispatch_done = true;
+#endif
     const auto advance_dispatch_send = [&]() __aicore__ {
 #if DEEP_GEMM_COMBINE_URMA
         if constexpr (kWorkspace.dispatch_urma_write) {
-            constexpr uint32_t experts_per_rank = kConfig.num_experts / kConfig.num_ranks;
-            constexpr uint32_t fast_experts = layout::kDispatchFastExperts < experts_per_rank ? layout::kDispatchFastExperts : experts_per_rank;
-            if constexpr (layout::kDispatchFastPrePackets == 0)
-                release_dispatch_metadata();
-            if (core_idx >= layout::kDispatchFastSendCores) {
-                release_dispatch_metadata();
-                dispatch_expert = kConfig.num_experts;
-                return false;
-            }
-            if (not dispatch_routes_ready) {
-                constexpr uint32_t count_cores = ceil_div(kConfig.num_experts, uint32_t{deep_gemm::kL2SectorBytes / sizeof(uint32_t)});
-                constexpr uint32_t route_cores = kConfig.num_ranks > count_cores ? kConfig.num_ranks : count_cores;
-                constexpr uint32_t metadata_cores = route_cores < kNumAICores ? route_cores : kNumAICores;
-                for (uint32_t owner = 0; owner < metadata_cores; ++owner)
-                    if (asc_load_dev(kWorkspace.dispatch_routes_ready.get_ptr(buffer, owner)) != current_epoch)
-                        return false;
-                asc_sync_data_barrier(DSB_DDR);
-                timer.fast_mark(FAST_ROUTES_READY);
-                // Counts are immutable for this epoch. Replay the shared packet order from UB.
-                copy_gm_to_ub(ub_dispatch_counts.ptr(), kWorkspace.dispatch_source_rows.get_ptr(buffer),
-                              1, kConfig.num_experts, kConfig.num_experts * sizeof(uint32_t));
-                notify<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
-                wait<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
-                dispatch_routes_ready = true;
-            }
-            while (dispatch_expert < kConfig.num_experts) {
-                const uint32_t expert_limit = dispatch_candidate_phase ? fast_experts : experts_per_rank;
-                if (dispatch_expert_chunks == ~0u and dispatch_local_expert < expert_limit) {
-                    dispatch_expert_chunks = 0;
-                    for (uint32_t peer = 0; peer < kConfig.num_ranks; ++peer) {
-                        if (peer == rank_idx) continue;
-                        const uint32_t rows = ub_dispatch_counts.ptr()[peer * experts_per_rank + dispatch_local_expert];
-                        dispatch_expert_chunks = max(dispatch_expert_chunks, ceil_div(rows, layout::kDispatchChunkRows));
-                    }
-                }
-                const uint32_t chunk_limit = dispatch_candidate_phase ?
-                    min(layout::kDispatchFastChunks, dispatch_expert_chunks) : dispatch_expert_chunks;
-                if (dispatch_local_expert >= expert_limit) {
-                    if (dispatch_candidate_phase) {
-                        dispatch_candidate_phase = false;
-                        dispatch_local_expert = dispatch_chunk = dispatch_peer_visit = 0;
-                        dispatch_expert_chunks = ~0u;
-                        release_dispatch_metadata();
-                        continue;
-                    }
-                    release_dispatch_metadata();
-                    dispatch_expert = kConfig.num_experts;
+            while (not dispatch_done) {
+                if (reg_local_expert >= kDispatchExpertsPerRank) {
+                    dispatch_done = true;
                     return false;
                 }
-                if (dispatch_chunk >= chunk_limit) {
-                    ++dispatch_local_expert;
-                    dispatch_expert_chunks = ~0u;
-                    dispatch_chunk = dispatch_peer_visit = 0;
+                if (reg_expert_chunks == ~0u) {
+                    reg_expert_chunks = 0;
+                    for (uint32_t r = 0; r < num_owned_ranks; ++r) {
+                        const uint32_t peer = owned_rank_begin + r;
+                        if (peer == rank_idx)
+                            continue;
+                        const uint32_t exp = peer * kDispatchExpertsPerRank + reg_local_expert;
+                        if (exp < owned_expert_begin or exp >= owned_expert_end)
+                            continue;
+                        const uint32_t total = dispatch_total_rows[exp - owned_expert_begin];
+                        reg_expert_chunks = max(reg_expert_chunks, ceil_div(total, layout::kDispatchChunkRows));
+                    }
+                }
+                if (reg_chunk >= reg_expert_chunks) {
+                    ++reg_local_expert;
+                    reg_chunk = 0;
+                    reg_rank_step = 0;
+                    reg_expert_chunks = ~0u;
                     continue;
                 }
-                if (not dispatch_candidate_phase and dispatch_local_expert < fast_experts and
-                    dispatch_chunk < layout::kDispatchFastChunks) {
-                    dispatch_chunk = min(layout::kDispatchFastChunks, kWorkspace.dispatch_chunks_per_expert);
+                if (reg_rank_step >= num_owned_ranks) {
+                    ++reg_chunk;
+                    reg_rank_step = 0;
                     continue;
                 }
-                if (dispatch_peer_visit == kConfig.num_ranks) {
-                    ++dispatch_chunk;
-                    dispatch_peer_visit = 0;
+                const uint32_t peer = owned_rank_begin + (reg_rank_step + rank_idx) % num_owned_ranks;
+                const uint32_t exp = peer * kDispatchExpertsPerRank + reg_local_expert;
+                if (peer == rank_idx or exp < owned_expert_begin or exp >= owned_expert_end) {
+                    ++reg_rank_step;
                     continue;
                 }
-                const uint32_t peer = (rank_idx + 1 + dispatch_peer_visit) % kConfig.num_ranks;
-                dispatch_expert = peer * experts_per_rank + dispatch_local_expert;
-                dispatch_row = dispatch_chunk * layout::kDispatchChunkRows;
-                const uint32_t total = ub_dispatch_counts.ptr()[dispatch_expert];
-                if (peer == rank_idx or dispatch_row >= total) {
-                    ++dispatch_peer_visit;
-                    continue;
-                }
-                if (not dispatch_candidate_phase or dispatch_task >= layout::kDispatchFastPrePackets)
-                    release_dispatch_metadata();
-                if (dispatch_task % layout::kDispatchFastSendCores != core_idx) {
-                    ++dispatch_task;
-                    ++dispatch_peer_visit;
+                const uint32_t local_idx = exp - owned_expert_begin;
+                const uint32_t total = dispatch_total_rows[local_idx];
+                const uint32_t sent = dispatch_sent_rows[local_idx];
+                const uint32_t chunk_begin = reg_chunk * layout::kDispatchChunkRows;
+                const uint32_t chunk_end = min(chunk_begin + layout::kDispatchChunkRows, total);
+                const uint32_t row_begin = max(chunk_begin, sent);
+                if (row_begin >= chunk_end) {
+                    ++reg_rank_step;
                     continue;
                 }
                 const auto peer_base = layout::SymBuffer::map(buffer, peer, ub_offsets.ptr());
-                if (asc_load_dev(&kWorkspace.retired.get_ptr(peer_base)->epoch) < current_epoch - 1) {
-                    release_dispatch_metadata();
+                if (asc_load_dev(&kWorkspace.retired.get_ptr(peer_base)->epoch) < current_epoch - 1)
                     return false;
-                }
 
-                const bool fast_packet = dispatch_candidate_phase and dispatch_task < layout::kDispatchFastPrePackets and not dispatch_released;
-                if (fast_packet and fast_packets == 0)
-                    timer.fast_mark(FAST_FIRST_ISSUE_BEGIN);
-                const uint32_t count = min(layout::kDispatchChunkRows, total - dispatch_row);
-                const uint64_t packet_idx = uint64_t{dispatch_expert} * kWorkspace.dispatch_chunks_per_expert +
-                    dispatch_row / layout::kDispatchChunkRows;
-                const auto packet = kWorkspace.dispatch_send.get_ptr(buffer, packet_idx * kWorkspace.dispatch_packet_bytes);
-                const auto x = reinterpret_cast<__gm__ float8_e4m3_t*>(packet + 32);
-                const auto sf = reinterpret_cast<__gm__ int16_t*>(packet + 32 + uint64_t{count} * kConfig.hidden);
+                const uint32_t count = chunk_end - row_begin;
+                const uint32_t row_offset_in_chunk = row_begin - chunk_begin;
+                const uint32_t ready_rows = chunk_end - chunk_begin;
+                const uint64_t ready_val = layout::pack_dispatch_ready(current_epoch, ready_rows);
+                const uint64_t remote_packet = (uint64_t{rank_idx} * kDispatchExpertsPerRank + reg_local_expert) *
+                    kWorkspace.dispatch_chunks_per_expert + reg_chunk;
                 const auto routes = kWorkspace.expert_token_topk_idx.get_ptr(buffer,
-                    uint64_t{dispatch_expert} * kConfig.num_src_slots_per_expert + dispatch_row);
-
-                // Reuse each receive slot after its stores; overlap packing across the three slots.
-                for (uint32_t row = 0; row < count; ++row) {
-                    const uint32_t stage_idx = row % kNumPullStages;
-                    wait<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx);
-                    const uint32_t token = asc_load_dev(routes + row) / kConfig.num_topk;
-                    copy_gm_to_ub(ub_pull_token[stage_idx], kWorkspace.input.acts.data.get_ptr(buffer, uint64_t{token} * kConfig.hidden),
-                                  kConfig.hidden, asc_load_l2_cache_mode::NOTALLOC_KEEP);
-                    copy_gm_to_ub(ub_pull_sf[stage_idx].ptr(), kWorkspace.input.acts.sf.get_ptr(buffer, uint64_t{token} * kConfig.num_input_sf_pairs),
-                                  1, kConfig.num_input_sf_pairs, kConfig.num_input_sf_pairs * sizeof(int16_t),
-                                  asc_load_l2_cache_mode::NOTALLOC_KEEP);
-                    notify<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
-                    wait<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
-                    copy_ub_to_gm(x + uint64_t{row} * kConfig.hidden, ub_pull_token[stage_idx].ptr(),
-                                  1, kConfig.hidden, kConfig.hidden, kWriteThroughShare);
-                    copy_ub_to_gm(sf + uint64_t{row} * kConfig.num_input_sf_pairs, ub_pull_sf[stage_idx].ptr(),
-                                  1, kConfig.num_input_sf_pairs, kConfig.num_input_sf_pairs * sizeof(int16_t), kWriteThroughShare);
-                    notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx);
-                }
-                wait_for_stores();
-                asc_store_dev(reinterpret_cast<__gm__ uint64_t*>(packet), current_epoch);
-                asc_sync_data_barrier(DSB_DDR);
+                    uint64_t{exp} * kConfig.num_src_slots_per_expert + row_begin);
 
                 if (jetty.has_peer(peer)) {
+                    const uint64_t packet_idx = uint64_t{exp} * kWorkspace.dispatch_chunks_per_expert + reg_chunk;
+                    const auto packet = kWorkspace.dispatch_send.get_ptr(buffer, packet_idx * kWorkspace.dispatch_packet_bytes);
+                    mte_write_dispatch_rows(packet + 32, routes, row_offset_in_chunk, count, kWriteThroughShare);
+                    wait_for_stores();
+                    asc_store_dev(reinterpret_cast<__gm__ uint64_t*>(packet), ready_val);
+                    asc_sync_data_barrier(DSB_DDR);
+
                     // ready checkpoints both Dispatch and older Combine work on this owner's SQ.
                     submit_urma(false);
                     {
                         TimerScope<kTimer> trace(timer, AIV_DISPATCH_BLOCK);
                         jetty.begin_stage(jetty_state->head);
-                        const uint64_t remote_packet = (uint64_t{rank_idx} * experts_per_rank + dispatch_local_expert) *
-                            kWorkspace.dispatch_chunks_per_expert + dispatch_chunk;
-                        const uint64_t payload_bytes = uint64_t{count} * (kConfig.hidden + kConfig.num_input_sf_pairs * sizeof(int16_t));
+                        const uint64_t payload_offset = 32 + uint64_t{row_offset_in_chunk} * kDispatchRowBytes;
+                        const uint64_t payload_bytes = uint64_t{count} * kDispatchRowBytes;
                         jetty_state->head = jetty.write_at(jetty_state->head, peer,
-                            kWorkspace.dispatch_inbox.offset + remote_packet * kWorkspace.dispatch_packet_bytes + 32,
-                            packet + 32, payload_bytes);
+                            kWorkspace.dispatch_inbox.offset + remote_packet * kWorkspace.dispatch_packet_bytes + payload_offset,
+                            packet + payload_offset, payload_bytes);
                         jetty_state->head = jetty.write_at(jetty_state->head, peer,
                             kWorkspace.dispatch_ready.offset + remote_packet * kL2SectorBytes, packet, sizeof(uint64_t));
                         submit_urma(true, true);
                     }
-                    if (fast_packet and fast_packets == 0) timer.fast_mark(FAST_FIRST_ISSUE_END);
                     if (jetty_state->head - jetty_state->start_head + 6 >= jetty_state->sq_depth or
                         jetty_state->completions - jetty_state->completed + 1 >= jetty_state->cq_depth) {
-                        release_dispatch_metadata();
                         retire_urma();
                     }
                 } else {
-                    // Same-host peers use the existing symmetric mapping, with payload before ready.
-                    const uint64_t remote_packet = (uint64_t{rank_idx} * experts_per_rank + dispatch_local_expert) *
-                        kWorkspace.dispatch_chunks_per_expert + dispatch_chunk;
-                    for (uint32_t row = 0; row < count; ++row) {
-                        wait<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, 0);
-                        copy_gm_to_ub(ub_pull_token[0], x + uint64_t{row} * kConfig.hidden, kConfig.hidden);
-                        copy_gm_to_ub(ub_pull_sf[0].ptr(), sf + uint64_t{row} * kConfig.num_input_sf_pairs,
-                                      1, kConfig.num_input_sf_pairs, kConfig.num_input_sf_pairs * sizeof(int16_t));
-                        notify<PIPE_MTE2, PIPE_MTE3>(kPullFull, 0);
-                        wait<PIPE_MTE2, PIPE_MTE3>(kPullFull, 0);
-                        auto dst = kWorkspace.dispatch_inbox.get_ptr(peer_base, remote_packet * kWorkspace.dispatch_packet_bytes + 32);
-                        copy_ub_to_gm(reinterpret_cast<__gm__ float8_e4m3_t*>(dst) + uint64_t{row} * kConfig.hidden,
-                                      ub_pull_token[0].ptr(), 1, kConfig.hidden, kConfig.hidden, kWriteThroughShare);
-                        copy_ub_to_gm(reinterpret_cast<__gm__ int16_t*>(dst + uint64_t{count} * kConfig.hidden) +
-                                          uint64_t{row} * kConfig.num_input_sf_pairs,
-                                      ub_pull_sf[0].ptr(), 1, kConfig.num_input_sf_pairs,
-                                      kConfig.num_input_sf_pairs * sizeof(int16_t), kWriteThroughShare);
-                        notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, 0);
-                    }
+                    // Same-host peers use direct 3-slot MTE write without local dispatch_send staging.
+                    const auto remote_payload = kWorkspace.dispatch_inbox.get_ptr(peer_base,
+                        remote_packet * kWorkspace.dispatch_packet_bytes + 32);
+                    mte_write_dispatch_rows(remote_payload, routes, row_offset_in_chunk, count,
+                                            asc_store_l2_cache_mode::NOTALLOC_CLEAN);
                     wait_for_stores();
                     asc_sync_data_barrier(DSB_DDR);
-                    asc_store_dev(kWorkspace.dispatch_ready.get_ptr(peer_base, remote_packet), current_epoch);
-                    if (fast_packet and fast_packets == 0) timer.fast_mark(FAST_FIRST_ISSUE_END);
+                    asc_store_dev(kWorkspace.dispatch_ready.get_ptr(peer_base, remote_packet), ready_val);
                 }
-                if (fast_packet) {
-                    ++fast_packets;
-                    fast_rows += count;
-                    fast_bytes += uint64_t{count} * (kConfig.hidden + kConfig.num_input_sf_pairs * sizeof(int16_t));
-                    timer.fast_counts(fast_packets, fast_rows, fast_bytes);
-                }
-                ++dispatch_peer_visit;
-                ++dispatch_task;
+                dispatch_sent_rows[local_idx] = chunk_end;
+                ++reg_rank_step;
                 return true;
             }
         }
@@ -2448,7 +2521,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         const bool pull_finished = phase0_released and metadata_ready and pull.pool_block_idx == num_routed_m_blocks;
         if (pull_finished and (epi.phase == sched::BlockPhase::kDone or (kLowLatency and epi.phase == sched::BlockPhase::kSharedLinear2)) and
             (kLowLatency or published_prefix == ~uint64_t{0}) and push.pool_block_idx == num_routed_m_blocks and
-            dispatch_expert >= kConfig.num_experts) {
+            dispatch_done) {
             close_sched_poll();
             return true;
         }
@@ -2504,6 +2577,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     notify<PIPE_MTE3, PIPE_S>(kCommDone);
     wait<PIPE_MTE3, PIPE_S>(kCommDone);
     auto urma_drain = urma::DrainState::capture(jetty_state);
+    if constexpr (kLowLatency)
+        reduce.init(2 * core_idx + 1, num_tokens > 2 * core_idx + 1 ? ceil_div(num_tokens - (2 * core_idx + 1), kNumAIVs) : 0);
     combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, 2 * core_idx + 1, active_bank, prev_tokens, reduce, rms_weight, rms_eps, timer, [&]() __aicore__ {
         while (epi.phase != sched::BlockPhase::kDone and
                (epi.phase == sched::BlockPhase::kNone or asc_load_dev(num_issued_gemms_ptr) > epi.num_completed_gemms))
@@ -2532,6 +2607,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                                                  (rank_idx + step_idx) % kConfig.num_ranks, ub_offsets.ptr()),
                           ub_ready_sentinel.template ptr<uint32_t>(), 1, 8, kDataBlockBytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
     }
+    if constexpr (kLowLatency)
+        reduce.init(2 * core_idx + 1, num_tokens > 2 * core_idx + 1 ? ceil_div(num_tokens - (2 * core_idx + 1), kNumAIVs) : 0);
     combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, 2 * core_idx + 1, active_bank, prev_tokens, reduce, rms_weight, rms_eps, timer, [&]() __aicore__ {
         if constexpr (kSentinel) {
             while (epi.phase != sched::BlockPhase::kDone and
@@ -2628,7 +2705,9 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     const uint64_t active_bank = kSentinel ? (current_epoch & 1ull) : 0ull;
     const uint32_t prev_tokens = kSentinel ? static_cast<uint32_t>(asc_load_dev(&kWorkspace.retired.get_ptr(buffer)->prev_tokens)) : 0u;
     const uint32_t num_reduce_tokens = num_tokens > aiv_idx ? ceil_div(num_tokens - aiv_idx, kNumAIVs) : 0;
-    CombineReduceState<kWorkspace> reduce{.token_idx = aiv_idx, .num_remaining_tokens = num_reduce_tokens};
+    CombineReduceState<kWorkspace> reduce(typename CombineReduceState<kWorkspace>::Uninit{});
+    if constexpr (not kLowLatency)
+        reduce.init(aiv_idx, num_reduce_tokens);
     if constexpr (kRMSNorm) {
         notify<PIPE_V, PIPE_MTE2, kNumReduceStages>(kReduceInputsEmpty);
         notify<PIPE_MTE3, PIPE_V>(kOutputRowEmpty);
@@ -2696,6 +2775,8 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
                 notify<PIPE_MTE3, PIPE_MTE2, final_reduce_stages<kWorkspace, false, rmsnorm_type>()>(kReduceEmpty);
             asc_sync_inter_arrive(PIPE_MTE3, kCombinePushRetiredID);
         }
+        if constexpr (kLowLatency)
+            reduce.init(aiv_idx, num_reduce_tokens);
         combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, aiv_idx, active_bank, prev_tokens, reduce, rms_weight, rms_eps, timer);
         if constexpr (kLowLatency and not kSentinel)
             asc_sync_inter_wait(PIPE_V, kCombinePushRetiredID);
