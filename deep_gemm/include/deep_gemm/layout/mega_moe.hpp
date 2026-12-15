@@ -29,6 +29,28 @@ constexpr uint32_t kJettyCacheBytesPerCore = 3200;
 // SIMT threads per metadata VF
 constexpr uint32_t kNumDispatchThreads = 512;
 constexpr uint32_t kDispatchChunkRows = 16;
+constexpr uint32_t kDispatchRowsMask = (1u << 24) - 1;
+__aicore__ constexpr uint32_t dispatch_send_lanes(uint32_t ranks, bool consumer_order) {
+    return consumer_order and ranks < kNumAICores ? kNumAICores / ranks : 1;
+}
+__aicore__ constexpr uint32_t dispatch_warm_chunks(uint32_t prefix, uint32_t chunks) {
+    return prefix >= 2 ? 0 : (chunks < 2 - prefix ? chunks : 2 - prefix);
+}
+// A zero stride selects round-major source rows when every source count is equal.
+__aicore__ constexpr uint32_t dispatch_stripe_source(uint32_t row, uint32_t total, uint32_t ranks) {
+    const uint32_t quota = BLOCK_M / ranks, per_source = total / ranks;
+    const uint32_t round = row / BLOCK_M, offset = row % BLOCK_M;
+    const uint32_t remaining = per_source - round * quota;
+    const uint32_t width = remaining < quota ? remaining : quota;
+    return offset / width * per_source + round * quota + offset % width;
+}
+__aicore__ constexpr uint32_t dispatch_stripe_row(uint32_t source_index, uint32_t total, uint32_t ranks) {
+    const uint32_t quota = BLOCK_M / ranks, per_source = total / ranks;
+    const uint32_t source = source_index / per_source, slot = source_index % per_source;
+    const uint32_t round = slot / quota, remaining = per_source - round * quota;
+    const uint32_t width = remaining < quota ? remaining : quota;
+    return round * BLOCK_M + source * width + slot % quota;
+}
 // All sources prioritize the same experts so their first GMM1 blocks can fill.
 __aicore__ constexpr bool dispatch_mte_prefix(uint32_t local_expert, uint32_t chunk) {
     return local_expert < 2 and chunk == 0;

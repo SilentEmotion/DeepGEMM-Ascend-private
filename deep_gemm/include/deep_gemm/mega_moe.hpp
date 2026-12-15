@@ -1569,6 +1569,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         wait<PIPE_MTE3, PIPE_S>(kCommDone);
     };
     const auto next_src_row = [&](uint32_t current) __aicore__ {
+        if (pull.src_m_stride == 0) {
+            const uint32_t row = layout::dispatch_stripe_row(current, pull.src_count, kConfig.num_ranks);
+            return layout::dispatch_stripe_source((row + kNumAICores) % pull.src_count, pull.src_count, kConfig.num_ranks);
+        }
         const uint32_t next = current + pull.src_m_step;
         return next < pull.src_count ? next : next - pull.src_count;
     };
@@ -1630,7 +1634,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 }
                 if constexpr (kPackedCombine)
                     pull.dst.init(0, pull.valid_m, expert_m_begin, pull.src_count, pull.src_m_stride);
-                pull.src_m_idx = static_cast<uint64_t>(expert_m_begin + core_idx) * pull.src_m_stride % pull.src_count;
+                pull.src_m_idx = pull.src_m_stride == 0
+                    ? layout::dispatch_stripe_source((expert_m_begin + core_idx) % pull.src_count, pull.src_count, kConfig.num_ranks)
+                    : static_cast<uint64_t>(expert_m_begin + core_idx) * pull.src_m_stride % pull.src_count;
                 if (pull.src_rank_idx != pull.src_first_rank and
                     pull.src_m_idx + pull.src_prefix < pull.src_m_end[pull.src_rank_idx - 1])
                     pull.src_rank_idx = pull.src_first_rank;
@@ -1857,6 +1863,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
     uint32_t dispatch_expert = kWorkspace.dispatch_urma_write ? core_idx : kConfig.num_experts;
     uint32_t dispatch_row = 0, dispatch_prefix_index = core_idx, dispatch_urma_index = core_idx;
+    constexpr uint32_t dispatch_lanes = layout::dispatch_send_lanes(kConfig.num_ranks, kPrioritizeFirstPull);
+    uint32_t dispatch_packed_rows = 0, dispatch_pack_span = MAX_DYNAMIC_ITER;
+    bool dispatch_row_initialized = false;
     bool dispatch_prefix_phase = true;
     bool dispatch_trace_started = false;
     uint32_t dispatch_source_trace = MAX_DYNAMIC_ITER, dispatch_peer_trace = MAX_DYNAMIC_ITER;
@@ -1864,7 +1873,6 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 #if DEEP_GEMM_COMBINE_URMA
         if constexpr (kWorkspace.dispatch_urma_write) {
             constexpr uint32_t experts_per_rank = kConfig.num_experts / kConfig.num_ranks;
-            constexpr uint32_t warm_experts = experts_per_rank < 2 ? experts_per_rank : 2;
             const auto next_expert = [&]() __aicore__ {
                 if constexpr (kPrioritizeFirstPull) {
                     if (dispatch_prefix_phase) {
@@ -1878,12 +1886,35 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             };
             while (true) {
                 if constexpr (kPrioritizeFirstPull) {
-                    if (dispatch_prefix_phase)
-                        dispatch_expert = dispatch_prefix_index < kConfig.num_ranks * warm_experts
-                            ? layout::dispatch_mte_expert(dispatch_prefix_index, experts_per_rank) : kConfig.num_experts;
-                    else
-                        dispatch_expert = dispatch_urma_index < kConfig.num_experts
-                            ? layout::dispatch_urma_expert(dispatch_urma_index, kConfig.num_ranks, experts_per_rank) : kConfig.num_experts;
+                    if (dispatch_prefix_phase) {
+                        const uint32_t peer = dispatch_prefix_index / 2;
+                        uint32_t wanted = dispatch_prefix_index % 2;
+                        dispatch_expert = kConfig.num_experts;
+                        if (peer < kConfig.num_ranks and jetty.has_peer(peer)) {
+                            for (uint32_t e = 0; e < experts_per_rank; ++e) {
+                                const uint32_t expert = peer * experts_per_rank + e;
+                                if (asc_load_dev(kWorkspace.dispatch_source_epoch.get_ptr(buffer, expert)) != current_epoch)
+                                    return false;
+                                asc_sync_data_barrier(DSB_DDR);
+                                const uint32_t rows = asc_load_dev(kWorkspace.dispatch_source_rows.get_ptr(buffer, expert));
+                                const uint32_t warm = rows >> 24;
+                                if (wanted < warm) {
+                                    dispatch_expert = expert;
+                                    dispatch_row = wanted * layout::kDispatchChunkRows;
+                                    break;
+                                }
+                                wanted -= warm;
+                            }
+                        }
+                        if (dispatch_expert == kConfig.num_experts and dispatch_prefix_index < 2 * kConfig.num_ranks) {
+                            next_expert();
+                            continue;
+                        }
+                    } else {
+                        const uint32_t peer = dispatch_urma_index / dispatch_lanes % kConfig.num_ranks;
+                        const uint32_t expert = dispatch_urma_index / (dispatch_lanes * kConfig.num_ranks);
+                        dispatch_expert = expert < experts_per_rank ? peer * experts_per_rank + expert : kConfig.num_experts;
+                    }
                 }
                 if (prefix_only and not dispatch_prefix_phase)
                     break;
@@ -1896,12 +1927,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 }
                 const uint32_t local_expert = dispatch_expert % experts_per_rank;
                 const uint32_t peer = dispatch_expert / experts_per_rank;
-                if (not jetty.has_peer(peer) or (dispatch_prefix_phase and local_expert >= 2)) {
+                if (not jetty.has_peer(peer) or (not kPrioritizeFirstPull and dispatch_prefix_phase and local_expert >= 2)) {
                     next_expert();
                     continue;
                 }
                 if constexpr (kTimer) {
-                    if (not dispatch_trace_started) {
+                    if (not dispatch_trace_started and dispatch_packed_rows == 0) {
                         dispatch_source_trace = timer.begin_send(AIV_DISPATCH_SOURCE_WAIT);
                         dispatch_trace_started = true;
                     }
@@ -1909,20 +1940,25 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 if (asc_load_dev(kWorkspace.dispatch_source_epoch.get_ptr(buffer, dispatch_expert)) != current_epoch)
                     return false;
                 asc_sync_data_barrier(DSB_DDR);
-                const uint32_t total = asc_load_dev(kWorkspace.dispatch_source_rows.get_ptr(buffer, dispatch_expert));
-                if (not dispatch_prefix_phase and local_expert < 2 and dispatch_row == 0)
-                    dispatch_row = min(layout::kDispatchChunkRows, total);
+                const uint32_t source_rows = asc_load_dev(kWorkspace.dispatch_source_rows.get_ptr(buffer, dispatch_expert));
+                const uint32_t total = source_rows & layout::kDispatchRowsMask;
+                const uint32_t warm_chunks = source_rows >> 24;
+                if (not dispatch_prefix_phase and not dispatch_row_initialized) {
+                    dispatch_row = (warm_chunks + dispatch_urma_index % dispatch_lanes) * layout::kDispatchChunkRows;
+                    dispatch_row_initialized = true;
+                }
                 if constexpr (kTimer) {
                     // End is when AIV1 observes ready, not the producer's publication timestamp.
                     timer.finish_send(AIV_DISPATCH_SOURCE_WAIT, dispatch_source_trace, dispatch_expert,
                                       dispatch_row / layout::kDispatchChunkRows, peer,
-                                      min(layout::kDispatchChunkRows, total - dispatch_row),
-                                      layout::dispatch_mte_prefix(local_expert, dispatch_row / layout::kDispatchChunkRows));
+                                      min(layout::kDispatchChunkRows, total > dispatch_row ? total - dispatch_row : 0u),
+                                      kPrioritizeFirstPull ? dispatch_prefix_phase : layout::dispatch_mte_prefix(local_expert, dispatch_row / layout::kDispatchChunkRows));
                     dispatch_source_trace = MAX_DYNAMIC_ITER;
                 }
-                if (dispatch_row == total or (dispatch_prefix_phase and dispatch_row != 0)) {
+                if (dispatch_row >= total) {
                     next_expert();
                     dispatch_row = 0;
+                    dispatch_row_initialized = false;
                     if constexpr (kTimer)
                         dispatch_trace_started = false;
                     continue;
@@ -1936,7 +1972,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 }
                 const uint32_t count = min(layout::kDispatchChunkRows, total - dispatch_row);
                 const uint32_t chunk = dispatch_row / layout::kDispatchChunkRows;
-                const bool mte_prefix = layout::dispatch_mte_prefix(dispatch_expert % experts_per_rank, chunk);
+                const bool mte_prefix = kPrioritizeFirstPull ? dispatch_prefix_phase : layout::dispatch_mte_prefix(local_expert, chunk);
                 const uint32_t packet_prefix = asc_load_dev(kWorkspace.dispatch_source_packet_prefix.get_ptr(buffer, dispatch_expert));
                 const uint64_t remote_packet = uint64_t{rank_idx} * kWorkspace.dispatch_packets_per_source + packet_prefix + chunk;
                 uint32_t dispatch_pack_trace = 0;
@@ -1944,7 +1980,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     timer.finish_send(AIV_DISPATCH_PEER_WAIT, dispatch_peer_trace, dispatch_expert,
                                       dispatch_row / layout::kDispatchChunkRows, peer, count, mte_prefix);
                     dispatch_peer_trace = MAX_DYNAMIC_ITER;
-                    dispatch_pack_trace = timer.begin_send(AIV_DISPATCH_PACK);
+                    if (dispatch_packed_rows == 0)
+                        dispatch_pack_span = timer.begin_send(AIV_DISPATCH_PACK);
+                    dispatch_pack_trace = dispatch_pack_span;
                 }
 
                 const auto routes = kWorkspace.expert_token_topk_idx.get_ptr(buffer,
@@ -1990,9 +2028,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     if constexpr (kTimer)
                         timer.finish_send(AIV_DISPATCH_WRITE_ISSUE, dispatch_barrier_trace, dispatch_expert,
                                           chunk, peer, count, true);
-                    dispatch_row += count;
-                    if constexpr (kTimer)
-                        dispatch_trace_started = dispatch_row == total or dispatch_prefix_phase;
+                    next_expert();
+                    dispatch_row = 0;
+                    dispatch_row_initialized = false;
+                    dispatch_trace_started = false;
                     return true;
                 }
 
@@ -2000,7 +2039,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 const uint64_t packet_idx = uint64_t{peer} * kWorkspace.dispatch_packets_per_source + packet_prefix + chunk;
                 const auto packet = kWorkspace.dispatch_send.get_ptr(buffer, packet_idx * kWorkspace.dispatch_packet_bytes);
                 wait<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
-                for (uint32_t row = 0; row < count; ++row) {
+                // Short turns protect the first compute wave. Once its input
+                // blocks are supplied, avoid paying four scheduler turns for
+                // every later packet and let bulk sends sustain the pipeline.
+                const uint32_t pack_quantum = pull.pool_block_idx < num_first_wave_blocks ? 4u : layout::kDispatchChunkRows;
+                const uint32_t pack_end = min(count, dispatch_packed_rows + pack_quantum);
+                for (uint32_t row = dispatch_packed_rows; row < pack_end; ++row) {
                     const uint32_t token = asc_load_dev(routes + row) / kConfig.num_topk;
                     load_dispatch_token<kConfig.hidden>(ub_dispatch_token[0],
                         kWorkspace.input.acts.data.get_ptr(buffer, uint64_t{token} * kConfig.hidden),
@@ -2013,6 +2057,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     wait_for_stores();
                 }
                 notify<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
+                dispatch_packed_rows = pack_end;
+                if (dispatch_packed_rows < count)
+                    return true;
+                dispatch_packed_rows = 0;
                 uint32_t dispatch_write_trace = 0;
                 if constexpr (kTimer) {
                     timer.finish_send(AIV_DISPATCH_PACK, dispatch_pack_trace, dispatch_expert, chunk, peer, count);
@@ -2045,10 +2093,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 if constexpr (kTimer)
                     timer.finish_send(AIV_DISPATCH_WRITE_ISSUE, dispatch_write_trace, dispatch_expert,
                                       dispatch_row / layout::kDispatchChunkRows, peer, count);
-                dispatch_row += count;
+                dispatch_row += dispatch_lanes * layout::kDispatchChunkRows;
                 if constexpr (kTimer)
-                    // The next turn may only retire this expert; it is not another packet.
-                    dispatch_trace_started = dispatch_row == total or dispatch_prefix_phase;
+                    dispatch_trace_started = dispatch_row >= total;
                 return true;
             }
         }
