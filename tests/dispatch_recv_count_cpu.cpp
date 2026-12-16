@@ -30,6 +30,24 @@ static void check(uint32_t ranks, uint32_t tokens, uint32_t seed) {
                 for (uint32_t lane = 0; lane < 32; ++lane)
                     if (lane % 8 < local)
                         lanes[lane] = counts[(warp * 32 + lane) / 8][destination * local + lane % 8];
+                std::vector<uint32_t> packet_ends(32);
+                for (uint32_t lane = 0; lane < 32; ++lane)
+                    packet_ends[lane] = l::dispatch_chunk_count(lanes[lane]);
+                for (uint32_t distance : {1u, 2u, 4u}) {
+                    const auto before = packet_ends;
+                    for (uint32_t lane = 0; lane < 32; ++lane)
+                        if (lane % 8 >= distance)
+                            packet_ends[lane] += before[lane - distance];
+                }
+                for (uint32_t lane = 0; lane < 32; ++lane) {
+                    const uint32_t expert = lane % 8;
+                    if (expert >= local) continue;
+                    const uint32_t source = (warp * 32 + lane) / 8;
+                    uint32_t sender_prefix = 0;
+                    for (uint32_t previous = 0; previous < expert; ++previous)
+                        sender_prefix += l::dispatch_chunk_count(counts[source][destination * local + previous]);
+                    assert(packet_ends[lane] - l::dispatch_chunk_count(lanes[lane]) == sender_prefix);
+                }
                 for (uint32_t distance : {16u, 8u}) {
                     const auto before = lanes;
                     for (uint32_t lane = 0; lane < 32; ++lane)

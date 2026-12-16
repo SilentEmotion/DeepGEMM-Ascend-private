@@ -156,6 +156,8 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
 #else
     constexpr bool kCountReceive = false;
 #endif
+    constexpr bool kCoalescedReceive = kCountReceive and kConfig.num_ranks == 64 and
+        kNumExpertsPerRank <= 8;
     constexpr uint32_t kNumCountsPerSector = kL2SectorBytes / sizeof(uint32_t);
     // Cover destination ranks and one expert per sending thread group, within the core budget.
     const uint32_t num_metadata_cores = min(max(kConfig.num_ranks, simt::ceil_div(kConfig.num_experts, kNumCountsPerSector)), kNumAICores);
@@ -270,7 +272,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         const auto send_counts = [&]() __aicore__ __simt_callee__ {
             for (uint32_t expert_idx = expert_begin + thread_idx; expert_idx < expert_end; expert_idx += layout::kNumDispatchThreads) {
                 const auto remote_base = layout::SymBuffer::map(buffer, expert_idx / kNumExpertsPerRank, ub_offsets);
-                if constexpr (kWorkspace.dispatch_urma_write) {
+                if constexpr (kWorkspace.dispatch_urma_write and not kCoalescedReceive) {
                     const uint32_t packet_prefix = asc_ldcg(kWorkspace.dispatch_source_packet_prefix.get_ptr(buffer, expert_idx));
                     const uint64_t directory = meta_bank * kWorkspace.dispatch_storage.experts +
                         uint64_t{rank_idx} * (kWorkspace.dispatch_storage.experts / kConfig.num_ranks) + expert_idx % kNumExpertsPerRank;
@@ -337,9 +339,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
 
     // Source-major counts share a cache line across local experts. For EP64,
     // one VF receives each source's expert lanes together instead of six cores
-    // repeatedly touching the same lines. The sender and count ABI are unchanged.
-    constexpr bool kCoalescedReceive = kCountReceive and kConfig.num_ranks == 64 and
-        kNumExpertsPerRank <= 8;
+    // repeatedly touching the same lines. Packet addresses and count ABI are unchanged.
     if constexpr (kCoalescedReceive) {
         if (core_idx == 0) {
             constexpr uint32_t kSourceLanes = 8;
@@ -359,6 +359,22 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                 *ptr = 0;
                 count &= layout::kCountValueMask;
                 *kWorkspace.expert_recv_stats.get_ptr(buffer, source * kNumExpertsPerRank + expert) = count;
+            }
+            // The compact inbox offset is a prefix of packet counts within
+            // this source's expert group. Rebuild the original sender offset
+            // locally so publishing a count needs no remote directory fence.
+            const uint32_t packets = layout::dispatch_chunk_count(count);
+            uint32_t packet_end = packets;
+            #pragma unroll
+            for (uint32_t distance = 1; distance < kSourceLanes; distance *= 2) {
+                const uint32_t previous = asc_shfl_up(packet_end, distance);
+                if (expert >= distance)
+                    packet_end += previous;
+            }
+            if (expert < kNumExpertsPerRank) {
+                const uint64_t directory = meta_bank * kWorkspace.dispatch_storage.experts +
+                    uint64_t{source} * (kWorkspace.dispatch_storage.experts / kConfig.num_ranks) + expert;
+                asc_stcg(kWorkspace.dispatch_inbox_packet_prefix.get_ptr(buffer, directory), packet_end - packets);
             }
             count += asc_shfl(count, lane ^ 16);
             count += asc_shfl(count, lane ^ 8);

@@ -115,3 +115,13 @@ AIV1来源游标复用已单独本地提交`334d07580f297150faef4c408d306966b06b
 `ep64-bs256-recvcount3-build` iteration 2完成隔离构建、8机部署、50个头文件核验及timer开/关目标编译链接。源码归档SHA256为`3bb02e7fca7f170300e3719b15cfb65e0d9c061ae2645ae15ae70a66e37df28a`，扩展SHA256为`010df2d503178bae914bd3e8b668a7f3c3b48636e7cb1b3a594a729728106150`，运行根目录`/dev/shm/codex-megamoe-ep64-recvcount3-bs256-20261216`。修改后主内核头SHA256为`81320470da5422ff84423ea6f0f3a6c96bed5380822ce4234251f2a9ae8a67e3`，comm/layout头保持31cd1b1身份。
 
 CANN 9.3/dav-3510，编译器SHA256仍为`6c1bfec4cee603b62f1d853651ec96b621d8bce572c4ff8e4063ca2c2ae32b25`。timer关闭object 149360 bytes、SHA256 `c5da34bbe70bb5e07717a5bdb0223b685a722cc6055cfb49b0f00165007e8eda`，timer开启161648 bytes、SHA256 `77d5875197f6e71f4300792841bb543757c324f51491363411084e80c2f7d982`。离线object未加载设备，构建阶段未启动NPU工作。独立设备验证由`ep64-bs256-recvcount3-validation`执行，不能据构建PASS宣称正确性或15 μs达标。
+
+## 已有trace的包络分析与本地offset重建实验
+
+任务`ep64-bs256-recvcount-envelope-analysis`只读核对三版192份ClockAlign JSON各自的manifest和逐文件SHA256，未新增NPU运行。基线/32cedd0/31cd1b1的每卡32核metadata开始跨度均值分别为2.267151/2.193000/2.205052 μs，结束跨度均值2.657240/3.357120/2.418531 μs。核间启动错位不足以单独解释相对15 μs的全部差距；这些包络仍不能拆分轮询、传输或算术耗时，也不证明某项修改的因果效果。逐核与逐轮分布保存在绿区`recvcount-saved-envelope-analysis01/report.json`。
+
+下一实验在334d075上仅改变packet prefix的发布位置。EP64协作接收模式已有同一来源全部本地专家count，可在每个8-lane来源组内对`ceil(count/16)`作exclusive prefix，得到与原发送端完全一致的packet offset。接收端写入原`dispatch_inbox_packet_prefix`的对应epoch bank/来源/expert槽；所有写入仍经过既有每线程fence、全block barrier及专家ready发布。发送端省去远端prefix写入和其后专用fence，仍按原count地址、arrival bit和bank发送count。其他模式维持原远端发布路径。
+
+原发送端本地`dispatch_source_packet_prefix`、rows、source epoch、weight/route内容、packet地址和枚举顺序均保留，跨机前两packet MTE后续URMA、机内全MTE以及完整epoch/data-as-flag检查未改。没有增加GM buffer，也没有改变AIV_METADATA计时边界。接收ready之前不得读取重建offset，payload仍单独等待全部flag；同一epoch的count和offset不跨bank复用。
+
+CPU模型新增32-lane、4个来源组的分段scan，与原发送端逐专家求和oracle逐项比较，涵盖零来源/零专家、非16行整除和不均匀路由；原count归约、来源寻址和Combine分组检查继续通过。该实验尚未通过目标编译或设备验证，不宣称达到15 μs。
