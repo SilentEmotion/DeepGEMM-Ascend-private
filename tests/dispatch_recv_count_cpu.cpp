@@ -22,6 +22,30 @@ static void check(uint32_t ranks, uint32_t tokens, uint32_t seed) {
             }
     const l::Workspace workspace{{ranks, experts, 1, tokens, topk, 5120, 2304}, 0, true};
     for (uint32_t destination = 0; destination < ranks; ++destination) {
+        if (ranks == 64) {
+            std::vector<uint32_t> partial(16 * local);
+            for (uint32_t warp = 0; warp < 16; ++warp) {
+                std::vector<uint32_t> lanes(32);
+                for (uint32_t lane = 0; lane < 32; ++lane)
+                    if (lane % 8 < local)
+                        lanes[lane] = counts[(warp * 32 + lane) / 8][destination * local + lane % 8];
+                for (uint32_t distance : {16u, 8u}) {
+                    const auto before = lanes;
+                    for (uint32_t lane = 0; lane < 32; ++lane)
+                        lanes[lane] += before[lane ^ distance];
+                }
+                for (uint32_t e = 0; e < local; ++e)
+                    partial[warp * local + e] = lanes[e];
+            }
+            for (uint32_t e = 0; e < local; ++e) {
+                uint32_t total = 0, oracle = 0;
+                for (uint32_t warp = 0; warp < 16; ++warp)
+                    total += partial[warp * local + e];
+                for (uint32_t source = 0; source < ranks; ++source)
+                    oracle += counts[source][destination * local + e];
+                assert(total == oracle);
+            }
+        }
         for (uint32_t e = 0; e < local; ++e) {
             const uint32_t global = destination * local + e;
             std::vector<uint32_t> prefix(ranks + 1);

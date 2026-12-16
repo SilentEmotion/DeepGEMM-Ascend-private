@@ -60,6 +60,20 @@
 
 截至进度回执`ep64-bs256-recvcount-baseline-progress` iteration 1，新版本计时调度PID42988经查询仍存活，16次占用检查均未满足全64卡空闲条件，尚未启动候选采集。不能把等待状态视作目标达标或失败；不重复启动、不干预其他负载。
 
+## 32cedd0计时结果：未达标
+
+后续采集完成，64卡退出0，三轮输出正确性与发送顺序检查全部通过；分析阶段仅因`<15 μs`均值门槛未满足退出1。6144个唯一metadata样本的均值22.181587 μs、median 21.667000 μs、min 11.755000 μs、max 35.575000 μs、P95 30.361950 μs、标准差4.711678 μs、CV 21.241393%。三轮均值为22.194721、24.699643、19.650396 μs；最大校准误差界2.685、2.675、2.677 μs。
+
+与上述同口径基线相比，本次样本池均值下降0.678218 μs（2.966859%）。两次独立采集存在轮间波动，未作重复实验显著性或单项因果判断。候选插桩kernel span均值401.578516 μs、P95 410.071700 μs、最大416.324000 μs，高于基线371.462370 μs；尚未做正式timer关闭性能采集，不以这些诊断span冒充正式task时延。接收侧顺序寻址的scalar扫描和访存成本需要后续核查。
+
+192份JSON共86668417 bytes，已下载绿区`C:\Users\l00654177\Desktop\URMA技术报告\megamoe\ep64_bs256_32cedd0_recvcount_clockalign_timer`，全部SHA256核对；manifest SHA256为`61fb5fb4384ff29f6882ab123390e84033812a74c0aa66d714ea771e62dad7f7`。逐卡、逐轮和逐卡逐轮分布及6144个core样本见该目录统计和CSV。绿区对比回执为`recvcount-aligned-comparison01/result.json`；采集PASS保存在`recvcount-alignedtimer01/result.json`，门槛未通过标记单列。正式性能仍受严格15 μs前置门槛约束。
+
+## 后续实验：按来源协作接收count
+
+仅改接收count的线程分工，发送代码、原weight/route和缓冲区布局保持32cedd0。EP64且每卡不超过8个本地expert时，core 0的512个SIMT线程按64个source×8个lane分组，6个有效expert lane连续读取并清零同一source count cache line，空lane参与warp归约但不访问GM。16个warp分别归约4个source，UB保存16×6个partial，所有writer fence与全block barrier后，各expert owner汇总16项、写回原总行数槽，按原ready/packed-block-count协议发布。其他形状使用32cedd0接收路径。
+
+目的为减少6个接收core重复访问、清零同一来源cache line，且同时接收全部64个来源；这是待测假设。新增UB为384 bytes，不改变Workspace、wire format、sender warp分工或AIV_METADATA计时边界。CPU模型增加按来源warp归约与独立expert总数oracle对比，包含零count和来源不均匀路由，通过。目标CANN编译与设备并发/计时尚待验证；不得据CPU模型宣称目标已达成。
+
 ## 旧版阶段诊断：仅作优化线索
 
 已完成的阶段诊断复测属于此前`9c12404`版本，不是本接收侧简化版。64卡、每卡3个输出及192份发送顺序trace通过。快照原校验错误地要求有符号clock64绝对值为正，3810个core样本被误判；实际无零快照、无每warp逆序。任务`ep64-bs256-phase03-recovered-analysis`从原始文件重新核对身份、完整性与顺序并恢复统计，没有重跑内核，原采集FAIL回执保留。
