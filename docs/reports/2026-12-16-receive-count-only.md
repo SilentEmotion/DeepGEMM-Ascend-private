@@ -139,3 +139,13 @@ CPU模型新增32-lane、4个来源组的分段scan，与原发送端逐专家�
 在未插桩9fa1019基础上，coalesced EP64接收分支把6个expert lane分别更新同一packed-count地址，改为首warp汇总各expert的routed M-block数，由thread 0一次原子增加`6*arrival_bit + block_sum`。保留每expert total写入至ready之前的fence，再由首warp所有lane在ready之后fence、参与完整32-lane归约，最后仅一个lane发布packed count。接收count、offset写入之后原有全block barrier保持；未删除epoch、payload flag、weight arrival或ready条件，没有新增GM buffer或改变wire format/计时边界。
 
 CPU模型核对各expert独立oracle算出的M-block数和原6次packed增量之和，与新一次发布的高位arrival及低位blocks完全一致，包含零专家/零来源、尾块和不同tokens/routing，通过。还须目标编译及完整8组×2重复设备正确性、发送顺序和未插桩6144样本验收；不据诊断数据宣称达到15 μs。
+
+## 46173d6目标构建与验证脚本
+
+合并packed-count发布代码已本地提交`46173d60681f913ca10c46e54cb57178e779203d`，未push。构建、8机部署、50头文件核对和CANN 9.3/dav-3510 timer开/关完整目标编译链接通过。源码归档SHA256 `9320f723f2fd0c860c11239d049e77ac1b23c25425381a6601cac4a387bea139`，扩展SHA256 `60bacecd824e30f6decb0d8158ba9e34d2a6c37fb78aabc968ba8d0ffa531b96`。运行根目录`/dev/shm/codex-megamoe-ep64-recvcount5-bs256-20261216`，comm头SHA256 `0c3e075010377842e3695abe1a5263f71a211f804b9f062cd1eed9b6be99b0f4`，main/layout头保持9fa1019身份。
+
+timer关闭object 149360 bytes、SHA256 `377e4d68becd06bcb272c80dbb79c373785369bfcbbb3c7221aacd4b08aed22e`；timer开启161648 bytes、SHA256 `2f32becc8fcb699e9eb4ed652ba2e9086786d4854bee5182977944495ba0d9d9`。离线object未加载设备，构建阶段未启动NPU工作。
+
+测试脚本本地提交`adbd32d`，未push。先运行完整8组×2重复，随后只读核对版本、包/全部运行文件、worker源码SHA256、每卡16次输出回执、192份原始trace的packet与发送顺序，并确认自身worker为0，建立独立`recvcount5-correctness-certified01/result.json`。原始`recvcount5-correctness01/result.json`及节点进程退出码保留；如果检查完成后启动器非零退出，不能改写为原进程PASS。缺失或失败的任何输出/trace、未退出的worker均使后续停止，不重跑已完成用例。
+
+未插桩版本的3轮ClockAlign采集与15 μs门槛保持不变。正式性能脚本的20次exp/30次MegaMoE循环AST与此前脚本一致：BF16[20000,30000]、AllReduce后一次同步、无窗口内辅助算子/同步/读回，timer关闭，按原始profiler每内核名/Task Type取后25条。只有真实6144样本池均值<15 μs且正确性和发送顺序证据通过才放行；各阶段原始进程状态单列。
