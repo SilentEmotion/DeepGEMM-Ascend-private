@@ -45,6 +45,21 @@
 
 正确性通过不代表耗时达标。已启动依赖正确性通过的`ep64-bs256-recvcount-aligned-comparison`，串行采集d6992f3和32cedd0同口径的独立ClockAlign+timer诊断；两者均逐次清零在放行前、采完3轮后再读回。尚待计时结果。
 
+## d6992f3同口径基线：已完成
+
+基线独立ClockAlign+timer采集及分析已完成，每卡3轮、32个AIV0，共6144个metadata样本。该数据对应实际开发基线d6992f3，替代此前引用其他通信策略版本bea15bb的22.033 μs作为本次比较依据。
+
+| 指标 | Count | Mean μs | Median μs | Min μs | Max μs | P95 μs | 标准差 μs | CV |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| AIV_METADATA | 6144 | 22.859805 | 22.632000 | 12.579000 | 36.652000 | 31.833100 | 4.986223 | 21.812185% |
+| 插桩kernel span | 192 | 371.462370 | 371.220500 | 362.620000 | 384.234000 | 377.337400 | 3.493755 | 0.940541% |
+
+三轮metadata均值分别为22.148647、25.908537、20.522229 μs，每轮2048个样本；存在轮间波动。拟合模型下放行偏差均为1 cycle，三轮最大校准误差界2.651、2.669、3.010 μs，不能忽略误差界。kernel span为timer诊断跨度，不是正式profiler task时延或端到端耗时。
+
+192份JSON已下载至绿区`C:\Users\l00654177\Desktop\URMA技术报告\megamoe\ep64_bs256_d6992f3_localmtebaseline_clockalign_timer`，共86665530 bytes，全部SHA256核对，manifest SHA256为`528368ac0f6a68ae6e95725264ffa4c1026ffdd7cc8eb4655085042c56204ad6`。逐卡、逐轮与逐card/core原始统计保存在该目录及绿区`localmtebaseline-alignedtimer01/aligned-timer-statistics.json`。
+
+截至进度回执`ep64-bs256-recvcount-baseline-progress` iteration 1，新版本计时调度PID42988经查询仍存活，16次占用检查均未满足全64卡空闲条件，尚未启动候选采集。不能把等待状态视作目标达标或失败；不重复启动、不干预其他负载。
+
 ## 旧版阶段诊断：仅作优化线索
 
 已完成的阶段诊断复测属于此前`9c12404`版本，不是本接收侧简化版。64卡、每卡3个输出及192份发送顺序trace通过。快照原校验错误地要求有符号clock64绝对值为正，3810个core样本被误判；实际无零快照、无每warp逆序。任务`ep64-bs256-phase03-recovered-analysis`从原始文件重新核对身份、完整性与顺序并恢复统计，没有重跑内核，原采集FAIL回执保留。
