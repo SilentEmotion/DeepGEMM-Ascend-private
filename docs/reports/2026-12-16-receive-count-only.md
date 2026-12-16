@@ -131,3 +131,11 @@ CPU模型新增32-lane、4个来源组的分段scan，与原发送端逐专家�
 本地offset重建提交`9fa1019ab821fa50921c923c8280260fcf7e4ee5`目标构建、8机部署和50头文件核验通过。源码归档SHA256 `7f9bdf45d99014cd7b60619020642e2748c8b64924ce0f1f3694d03c7ad8874f`，扩展SHA256 `674ce152d913442e34200ec63b6fe2e757c56efdcbeadc82628df912d2f14296`。timer关闭object SHA256 `08e762dd431a02cd715f44b4e17aa4380e92733df57b4c89f2d9f0d4c9f8c8f5`、149360 bytes；timer开启 `f42472e019e426414c6c4cfee8f8033a263ae71fa29f1873b86a25be92498b70`、161648 bytes。未加载执行离线object，未宣称15 μs达标。
 
 334d075设备任务在正确性阶段返回非零退出，后续只读审计确认64卡全部8组×2输出回执和三轮trace回执均PASS，192份trace均存在；启动器均记录SIGTERM，现自身worker为0，已查日志无异常。原FAIL保留，先复核文件、另建恢复证据，不将其解释成数值或发送顺序失败。用户要求优先打点路由扫描，故下一设备采集为独立诊断提交486a69f，报告见该诊断分支`docs/reports/2026-12-16-route-scan-profile.md`；334d075和9fa1019未插桩版本的6144样本验收仍待完成。
+
+## 基于细分诊断的下一实验：合并全局packed-count发布
+
+细分诊断bec505b已通过64卡×3轮输出、阶段工作量和6144项发送顺序检查。其原始周期均值显示：count到达轮询5706.950 cycles，接收block barrier 9494.590，expert total fence 618.734，发出packed-count更新后receiver global-ready等待7418.182；其他core的global-ready等待23908.206。packet-prefix计算87.212、source count partial归约92.010。区间跨warp/core重叠，block barrier包含等待较慢warp，不视为纯barrier指令成本；原子发射40.818也不是完成延迟。这些结果支持优先验证packed-count发布方式，不能直接证明因果。
+
+在未插桩9fa1019基础上，coalesced EP64接收分支把6个expert lane分别更新同一packed-count地址，改为首warp汇总各expert的routed M-block数，由thread 0一次原子增加`6*arrival_bit + block_sum`。保留每expert total写入至ready之前的fence，再由首warp所有lane在ready之后fence、参与完整32-lane归约，最后仅一个lane发布packed count。接收count、offset写入之后原有全block barrier保持；未删除epoch、payload flag、weight arrival或ready条件，没有新增GM buffer或改变wire format/计时边界。
+
+CPU模型核对各expert独立oracle算出的M-block数和原6次packed增量之和，与新一次发布的高位arrival及低位blocks完全一致，包含零专家/零来源、尾块和不同tokens/routing，通过。还须目标编译及完整8组×2重复设备正确性、发送顺序和未插桩6144样本验收；不据诊断数据宣称达到15 μs。

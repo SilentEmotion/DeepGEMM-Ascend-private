@@ -56,6 +56,8 @@ static void check(uint32_t ranks, uint32_t tokens, uint32_t seed) {
                 for (uint32_t e = 0; e < local; ++e)
                     partial[warp * local + e] = lanes[e];
             }
+            std::array<uint32_t, 32> block_lanes{};
+            uint32_t original_packed = 0;
             for (uint32_t e = 0; e < local; ++e) {
                 uint32_t total = 0, oracle = 0;
                 for (uint32_t warp = 0; warp < 16; ++warp)
@@ -63,7 +65,14 @@ static void check(uint32_t ranks, uint32_t tokens, uint32_t seed) {
                 for (uint32_t source = 0; source < ranks; ++source)
                     oracle += counts[source][destination * local + e];
                 assert(total == oracle);
+                block_lanes[e] = workspace.config.get_routed_m_blocks<true>(total);
+                original_packed += l::kCountArrivalBit + workspace.config.get_routed_m_blocks<true>(oracle);
             }
+            const uint32_t blocks = std::accumulate(block_lanes.begin(), block_lanes.end(), 0u);
+            const uint32_t packed = local * l::kCountArrivalBit + blocks;
+            assert(packed == original_packed);
+            assert((packed & ~l::kCountValueMask) == local * l::kCountArrivalBit);
+            assert((packed & l::kCountValueMask) == blocks);
         }
         for (uint32_t e = 0; e < local; ++e) {
             const uint32_t global = destination * local + e;

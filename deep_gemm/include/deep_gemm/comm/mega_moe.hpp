@@ -383,6 +383,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             // Every count writer retires its GM stores before the owners publish ready.
             asc_threadfence();
             asc_syncthreads();
+            uint32_t contributed_blocks = 0;
             if (thread_idx < kNumExpertsPerRank) {
                 uint32_t total = 0;
                 for (uint32_t warp = 0; warp < kWarps; ++warp)
@@ -393,8 +394,16 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                     asc_atomic_add(cumulative_local_expert_recv_stats + thread_idx, static_cast<int32_t>(total));
                 asc_threadfence();
                 asc_stcg(kWorkspace.progress.metadata_ready.get_ptr(buffer, thread_idx), layout::kMetadataPrefixesReady);
-                asc_atomic_add(kWorkspace.routed_m_block_count.get_ptr(buffer),
-                    layout::kCountArrivalBit + kConfig.template get_routed_m_blocks<kLowLatency>(total));
+                contributed_blocks = kConfig.template get_routed_m_blocks<kLowLatency>(total);
+            }
+            if (thread_idx < kNumThreadsPerWarp) {
+                // Every expert owner releases its ready store before this warp
+                // publishes all arrivals in one update to the shared count line.
+                asc_threadfence();
+                const uint32_t blocks = asc_reduce_add(contributed_blocks);
+                if (thread_idx == 0)
+                    asc_atomic_add(kWorkspace.routed_m_block_count.get_ptr(buffer),
+                        kNumExpertsPerRank * layout::kCountArrivalBit + blocks);
             }
         }
     } else {
