@@ -39,7 +39,11 @@
 
 此前三次准备均在编译前停止：Git工作区检查失败、Windows归档解压长路径限制、扩展路径前缀重复添加。随后从SHA256已核对的原始归档准备，扩展路径转换改为幂等，保留此前失败目录。没有把这些准备失败算作内核正确性失败。
 
-`ep64-bs256-recvcount-correctness` iteration 2已进入执行，尚未返回完成结果；首次依赖任务因构建前置失败停止，未启动NPU工作。构建通过尚不证明设备正确性或耗时达标。
+`ep64-bs256-recvcount-correctness` iteration 2通过：64卡、每卡8组用例×2重复，共1024次候选输出对比，192份rank-relative trace、6144项逐core发送顺序检查全部通过。参考为native MTE融合路径，不是独立数学参考。第二次占用检查全64卡空闲后启动；原始回执在绿区`recvcount-correctness01/result.json`，汇总在`recvcount-validation02/result.json`，运行目录`/dev/shm/codex-megamoe-ep64-recvcount-bs256-correctness01`。首次依赖任务因构建前置失败停止，未启动NPU工作。
+
+八组用例为`(tokens, seed, routing)`：`(256,0,balanced)`、`(255,1,balanced)`、`(128,2,balanced)`、`(256,1,uniform)`、`(255,2,uniform)`、`(128,0,concentrated)`、`(255,0,balanced)`、`(256,0,balanced)`。集中路由发往全局expert 0–5，覆盖其他expert和来源的零count；连续变化tokens及重复调用覆盖epoch和bank复用。每份balanced trace核对160个MTE packet、224个URMA packet、160个MTE barrier，384个packet身份唯一且每packet 4行；同机每peer 6个MTE，跨机每peer 2个MTE和4个URMA。所有core的已记录接收/SwiGLU起点不早于自身最后发送点。
+
+正确性通过不代表耗时达标。已启动依赖正确性通过的`ep64-bs256-recvcount-aligned-comparison`，串行采集d6992f3和32cedd0同口径的独立ClockAlign+timer诊断；两者均逐次清零在放行前、采完3轮后再读回。尚待计时结果。
 
 ## 旧版阶段诊断：仅作优化线索
 
