@@ -85,3 +85,11 @@ CANN 9.3/dav-3510完整目标内核离线编译、链接通过：timer关闭obje
 6144个诊断AIV_METADATA样本均值28.805263 μs、P95 32.694950 μs、最大36.992000 μs；该分支有额外阶段写入，不用于最终验收。count owner core 0–5的首warp在count接收/规约区间占其VF span均值55.50%，其余core在global-ready等待区间占58.56%。weight发布通常早于global-ready完成。区间包含通信等待、规约和诊断记录，不能解释成纯算术耗时，也不把不同core/warp的并行区间相加；原始SIMT clock64仅报周期，不转换成系统时间μs。
 
 192份阶段JSON共18555619 bytes，已下载绿区`C:\Users\l00654177\Desktop\URMA技术报告\megamoe\ep64_bs256_9c12404_metadata_phases_retry03`，全部SHA256核对；manifest SHA256为`f2aa5a64416c981200fdef23731470a8d1922b33374353b43fce18361cee9c2a`。
+
+## 31cd1b1设备正确性与中断恢复
+
+原任务`ep64-bs256-recvcount2-validation`在rank-relative诊断导出阶段退出，64卡的8组×2重复输出检查均已写出PASS，但只有8卡写出全部三轮trace验证回执，因此原采集仍记FAIL，不作为6144样本验收。8台启动器均记录SIGTERM，sender PID为0；该记录不足以确定信号发起者。后续只读检查确认自身worker全部退出，各机`/dev/shm`空闲均大于842 GB，已查worker日志未发现异常。没有停止其他负载或重置设备。
+
+任务`ep64-bs256-recvcount2-recovered-traces`从已有文件恢复独立证据：核对扩展和全部runtime manifest文件SHA256，复核64卡全部1024次输出回执及每卡第0、1轮共128份trace的SHA256、packet数量、来源分配和4096项逐core发送先于已记录接收/SwiGLU检查，全部通过。每trace仍为160个MTE、224个URMA、160个MTE barrier，384个唯一4行packet；同机每peer 6个MTE、跨机每peer 2个MTE加4个URMA。第三轮不完整导出不计入此次恢复检查；未重跑NPU，也不将rank-relative计时用于ClockAlign验收。
+
+独立恢复回执保存在绿区`recvcount2-correctness-recovered01/result.json`，与原`recvcount2-correctness01/result.json`的FAIL状态分开保存。后续ClockAlign采集仍须新收齐192份trace、64卡三轮输出及6144个唯一AIV_METADATA样本，并重新验证发送顺序；严格均值<15 μs门槛和正式性能前置条件不变。
