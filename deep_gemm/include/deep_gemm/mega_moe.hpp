@@ -1378,6 +1378,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     constexpr bool kHasSharedExperts = kConfig.num_shared_experts > 0;
     constexpr bool kPrioritizeFirstPull = kWorkspace.dispatch_urma_write and kLowLatency and
                                           kConfig.pod_union_sync == layout::PodUnionSync::kOff;
+    constexpr bool kCountReceive = kPrioritizeFirstPull and kPackedCombine;
     constexpr uint32_t num_first_wave_blocks = ceil_div(kNumAICores, kConfig.get_num_linear1_n_blocks());
 
     constexpr uint32_t kNumOutputSFPairs = 2;
@@ -1547,6 +1548,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         uint32_t stage_idx = 0;
         uint32_t m_idx_in_block;
         uint32_t valid_m;
+        uint32_t expert_m_begin = 0;
         sched::ExpertCursor<kWorkspace, kLowLatency> expert;
 
         DispatchDestination dst;
@@ -1592,65 +1594,89 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             pull.valid_m = pull.expert.advance_to(buffer, pull.pool_block_idx, &expert_m_begin, not metadata_ready);
             if (pull.valid_m == 0)
                 return;
-            if (expert_m_begin == 0 or (kConfig.pod_union_fixed_m and not lag_enabled)) {
-                pull.src_m_end = kWorkspace.expert_src_m_end.get_ptr(buffer, pull.expert.local_expert_idx * kConfig.src_m_end_gm_stride);
-                for (uint32_t src_rank_idx = 0; src_rank_idx < kConfig.num_ranks; src_rank_idx += kDCacheLineBytes / sizeof(uint32_t))
-                    __asc_aicore::asc_dcci_single(pull.src_m_end + src_rank_idx);
-            }
-            if (kConfig.pod_union_fixed_m and not lag_enabled) {
-                const auto rows = sched::get_pod_v4_rows(buffer, pull.expert, expert_m_begin, pull.valid_m, v4_group);
-                const uint32_t dst_begin = kPackedCombine ? rows.dst_begin(pull.valid_m) : rows.begin;
-                pull.valid_m = rows.end;
-                pull.m_idx_in_block = sched::get_owner_first_row(rows.begin, core_idx);
-                if (pull.m_idx_in_block < pull.valid_m) {
-                    constexpr uint32_t kLocalExperts = kConfig.num_experts / kConfig.num_ranks;
-                    pull.src_count = rows.group_tokens;
-                    pull.src_prefix = rows.src_prefix;
-                    pull.src_first_rank = pull.src_rank_idx = rows.first_src_rank;
-                    pull.src_m_stride = asc_load_dev(kWorkspace.expert_src_m_stride.get_ptr(
-                        buffer, v4_group * kLocalExperts + pull.expert.local_expert_idx));
-                    if constexpr (kPackedCombine)
-                        pull.dst.init(dst_begin, rows.end - rows.begin, expert_m_begin + rows.begin - rows.expert_group_begin,
-                                      pull.src_count, pull.src_m_stride);
-                    const uint32_t row = expert_m_begin + pull.m_idx_in_block - rows.expert_group_begin;
-                    pull.src_m_idx = static_cast<uint64_t>(row) * pull.src_m_stride % pull.src_count;
-                    pull.src_m_step = kNumAICores * pull.src_m_stride % pull.src_count;
-                }
+            if constexpr (kCountReceive) {
+                pull.expert_m_begin = expert_m_begin;
+                pull.src_rank_idx = 0;
+                pull.src_prefix = 0;
             } else {
-                pull.src_count = pull.expert.num_expert_tokens;
-                pull.src_prefix = pull.expert.src_m_begin;
-                pull.src_first_rank = pull.expert.first_src_rank;
-                if (expert_m_begin == 0) {
-                    const uint32_t stride_idx = pull.expert.phase_major ? pull.expert.expert_visit : pull.expert.local_expert_idx;
-                    pull.src_m_stride = asc_load_dev(kWorkspace.expert_src_m_stride.get_ptr(buffer, stride_idx));
-                    if (pull.expert.phase_major)
-                        pull.src_rank_idx = pull.src_first_rank;
-                    pull.src_m_step = kNumAICores * pull.src_m_stride % pull.src_count;
+                if (expert_m_begin == 0 or (kConfig.pod_union_fixed_m and not lag_enabled)) {
+                    pull.src_m_end = kWorkspace.expert_src_m_end.get_ptr(buffer, pull.expert.local_expert_idx * kConfig.src_m_end_gm_stride);
+                    for (uint32_t src_rank_idx = 0; src_rank_idx < kConfig.num_ranks; src_rank_idx += kDCacheLineBytes / sizeof(uint32_t))
+                        __asc_aicore::asc_dcci_single(pull.src_m_end + src_rank_idx);
                 }
-                if constexpr (kPackedCombine)
-                    pull.dst.init(0, pull.valid_m, expert_m_begin, pull.src_count, pull.src_m_stride);
-                pull.src_m_idx = static_cast<uint64_t>(expert_m_begin + core_idx) * pull.src_m_stride % pull.src_count;
-                if (pull.src_rank_idx != pull.src_first_rank and
-                    pull.src_m_idx + pull.src_prefix < pull.src_m_end[pull.src_rank_idx - 1])
-                    pull.src_rank_idx = pull.src_first_rank;
+                if (kConfig.pod_union_fixed_m and not lag_enabled) {
+                    const auto rows = sched::get_pod_v4_rows(buffer, pull.expert, expert_m_begin, pull.valid_m, v4_group);
+                    const uint32_t dst_begin = kPackedCombine ? rows.dst_begin(pull.valid_m) : rows.begin;
+                    pull.valid_m = rows.end;
+                    pull.m_idx_in_block = sched::get_owner_first_row(rows.begin, core_idx);
+                    if (pull.m_idx_in_block < pull.valid_m) {
+                        constexpr uint32_t kLocalExperts = kConfig.num_experts / kConfig.num_ranks;
+                        pull.src_count = rows.group_tokens;
+                        pull.src_prefix = rows.src_prefix;
+                        pull.src_first_rank = pull.src_rank_idx = rows.first_src_rank;
+                        pull.src_m_stride = asc_load_dev(kWorkspace.expert_src_m_stride.get_ptr(
+                            buffer, v4_group * kLocalExperts + pull.expert.local_expert_idx));
+                        if constexpr (kPackedCombine)
+                            pull.dst.init(dst_begin, rows.end - rows.begin, expert_m_begin + rows.begin - rows.expert_group_begin,
+                                          pull.src_count, pull.src_m_stride);
+                        const uint32_t row = expert_m_begin + pull.m_idx_in_block - rows.expert_group_begin;
+                        pull.src_m_idx = static_cast<uint64_t>(row) * pull.src_m_stride % pull.src_count;
+                        pull.src_m_step = kNumAICores * pull.src_m_stride % pull.src_count;
+                    }
+                } else {
+                    pull.src_count = pull.expert.num_expert_tokens;
+                    pull.src_prefix = pull.expert.src_m_begin;
+                    pull.src_first_rank = pull.expert.first_src_rank;
+                    if (expert_m_begin == 0) {
+                        const uint32_t stride_idx = pull.expert.phase_major ? pull.expert.expert_visit : pull.expert.local_expert_idx;
+                        pull.src_m_stride = asc_load_dev(kWorkspace.expert_src_m_stride.get_ptr(buffer, stride_idx));
+                        if (pull.expert.phase_major)
+                            pull.src_rank_idx = pull.src_first_rank;
+                        pull.src_m_step = kNumAICores * pull.src_m_stride % pull.src_count;
+                    }
+                    if constexpr (kPackedCombine)
+                        pull.dst.init(0, pull.valid_m, expert_m_begin, pull.src_count, pull.src_m_stride);
+                    pull.src_m_idx = static_cast<uint64_t>(expert_m_begin + core_idx) * pull.src_m_stride % pull.src_count;
+                    if (pull.src_rank_idx != pull.src_first_rank and
+                        pull.src_m_idx + pull.src_prefix < pull.src_m_end[pull.src_rank_idx - 1])
+                        pull.src_rank_idx = pull.src_first_rank;
+                }
             }
         }
 
         for (uint32_t step_idx = 0; step_idx < (kLowLatency ? ceil_div(BLOCK_M, kNumAICores) : kNumCommRowsPerStep) and pull.m_idx_in_block < pull.valid_m; ++ step_idx) {
             const uint32_t m_idx_in_block = pull.m_idx_in_block;
             const uint32_t stage_idx = pull.stage_idx;
-            const uint32_t first_src = pull.src_m_idx;
-            uint32_t dst2 = 0;
-            while (pull.src_m_idx + pull.src_prefix >= pull.src_m_end[pull.src_rank_idx])
-                ++ pull.src_rank_idx;
-            const uint32_t src_rank_idx = pull.src_rank_idx;
-            const uint32_t peer_begin = src_rank_idx == 0 ? 0 : pull.src_m_end[src_rank_idx - 1] - pull.src_prefix;
-            const uint32_t peer_end = pull.src_m_end[src_rank_idx] - pull.src_prefix;
-            const uint32_t dst = kPackedCombine ? pull.dst.row(first_src, pull.src_count, pull.src_m_stride) : m_idx_in_block;
-            uint32_t peer_dst = 0;
-            const uint32_t src_slot_idx = kPackedCombine
-                ? pull.dst.slot(dst, peer_begin, peer_end, pull.src_count, pull.src_m_stride, &peer_dst)
-                : first_src - peer_begin;
+            uint32_t dst2 = 0, src_rank_idx, peer_begin, peer_end, dst, peer_dst = 0, src_slot_idx;
+            if constexpr (kCountReceive) {
+                const uint32_t row = pull.expert_m_begin + m_idx_in_block;
+                constexpr uint32_t kLocalExperts = kConfig.num_experts / kConfig.num_ranks;
+                uint32_t count;
+                while (true) {
+                    count = asc_load_dev(kWorkspace.expert_recv_stats.get_ptr(buffer,
+                        pull.src_rank_idx * kLocalExperts + pull.expert.local_expert_idx));
+                    if (row - pull.src_prefix < count)
+                        break;
+                    pull.src_prefix += count;
+                    ++pull.src_rank_idx;
+                }
+                src_rank_idx = pull.src_rank_idx;
+                peer_begin = pull.src_prefix;
+                peer_end = peer_begin + count;
+                src_slot_idx = row - peer_begin;
+                dst = m_idx_in_block;
+            } else {
+                const uint32_t first_src = pull.src_m_idx;
+                while (pull.src_m_idx + pull.src_prefix >= pull.src_m_end[pull.src_rank_idx])
+                    ++ pull.src_rank_idx;
+                src_rank_idx = pull.src_rank_idx;
+                peer_begin = src_rank_idx == 0 ? 0 : pull.src_m_end[src_rank_idx - 1] - pull.src_prefix;
+                peer_end = pull.src_m_end[src_rank_idx] - pull.src_prefix;
+                dst = kPackedCombine ? pull.dst.row(first_src, pull.src_count, pull.src_m_stride) : m_idx_in_block;
+                src_slot_idx = kPackedCombine
+                    ? pull.dst.slot(dst, peer_begin, peer_end, pull.src_count, pull.src_m_stride, &peer_dst)
+                    : first_src - peer_begin;
+            }
             bool inbox_input = false;
             __gm__ uint8_t* inbox_token = nullptr;
 #if DEEP_GEMM_COMBINE_URMA
@@ -1693,7 +1719,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 return static_cast<uint32_t>(metadata) / kConfig.num_topk;
             };
 
-            consume_src_row();
+            if constexpr (not kCountReceive)
+                consume_src_row();
             const auto remote_base = layout::SymBuffer::map(buffer, src_rank_idx, ub_offsets.ptr());
 
             // Resolve the source token
@@ -1807,11 +1834,17 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     combine_m_idx = (route >> layout::kReturnTokenBits) & layout::kReturnRowMask;
                     if constexpr (kPackedCombine) {
                         const uint32_t row = dst - pool_base;
-                        const uint32_t offset = row - peer_dst;
-                        uint32_t send_rows = 0;
-                        if (offset % layout::kReturnBatch == 0) {
-                            const uint32_t end = pull.dst.row(peer_end, pull.src_count, pull.src_m_stride);
-                            send_rows = layout::return_batch_rows<layout::kReturnBatch>(offset, end - row);
+                        uint32_t send_rows;
+                        if constexpr (kCountReceive) {
+                            send_rows = layout::dispatch_return_rows(pull.expert_m_begin + row,
+                                peer_begin, peer_end, pull.expert_m_begin, pull.valid_m);
+                        } else {
+                            const uint32_t offset = row - peer_dst;
+                            send_rows = 0;
+                            if (offset % layout::kReturnBatch == 0) {
+                                const uint32_t end = pull.dst.row(peer_end, pull.src_count, pull.src_m_stride);
+                                send_rows = layout::return_batch_rows<layout::kReturnBatch>(offset, end - row);
+                            }
                         }
                         combine_m_idx |= layout::kGroupedRows | (send_rows << layout::kReturnRowBits);
                     }

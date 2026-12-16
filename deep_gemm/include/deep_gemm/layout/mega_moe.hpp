@@ -117,6 +117,17 @@ constexpr uint32_t return_batch_width(uint32_t num_tokens) {
     return num_tokens >= 128 && num_tokens <= 512 ? kReturnBatch : 1u;
 }
 
+// Linear write-receive rows are grouped only within one source and M-block.
+__aicore__ constexpr uint32_t dispatch_return_rows(uint32_t row, uint32_t source_begin,
+                                                  uint32_t source_end, uint32_t block_begin,
+                                                  uint32_t block_rows) {
+    const uint32_t begin = source_begin > block_begin ? source_begin : block_begin;
+    const uint32_t end = source_end < block_begin + block_rows ? source_end : block_begin + block_rows;
+    if ((row - begin) % kReturnBatch != 0)
+        return 0;
+    return end - row < kReturnBatch ? end - row : kReturnBatch;
+}
+
 template <uint32_t Width>
 __aicore__ constexpr uint32_t return_batch_rows(uint32_t offset, uint32_t remaining) {
     return offset % Width ? 0 : (remaining < Width ? remaining : Width);
