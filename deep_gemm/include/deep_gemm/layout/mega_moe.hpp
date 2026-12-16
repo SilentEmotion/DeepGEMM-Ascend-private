@@ -95,7 +95,7 @@ static constexpr __aicore__ auto ceil_div(lhs_t value, rhs_t divisor) -> decltyp
 constexpr __aicore__ bool supports_pod_union(uint32_t num_ranks) { return num_ranks == 32 or num_ranks == 64; }
 
 enum class PodUnionSync : uint32_t {kOff = 0, kV2 = 2, kV3 = 3, kV4 = 4, kV5 = 5};
-constexpr uint32_t kPodFixedMSchedule = 1, kPodLagSchedule = 2;
+constexpr uint32_t kPodFixedMSchedule = 1;
 
 // V4 按原来的 FRAC_MN 均分方式计算 M 行区间，通信分组只在区间上取交集。
 struct ExpertBlockRows { uint32_t begin, end; };
@@ -136,7 +136,9 @@ struct Config {
     PodUnionSync pod_union_sync = PodUnionSync::kOff;
 
     const bool pod_union_phases = pod_union_sync == PodUnionSync::kV2 or pod_union_sync == PodUnionSync::kV3;
-    const bool pod_union_fixed_m = pod_union_sync == PodUnionSync::kV4 or pod_union_sync == PodUnionSync::kV5;
+    const bool pod_union_fixed_m = pod_union_sync == PodUnionSync::kV4;
+    const bool pod_union_v5 = pod_union_sync == PodUnionSync::kV5;
+    const bool pod_union_two_phase = pod_union_phases or pod_union_v5;
 
     const uint32_t shared_intermediate_hidden = num_shared_experts * intermediate_hidden;
     const uint32_t num_input_sf_pairs = hidden / MX_SF_DIVISOR;
@@ -168,7 +170,7 @@ struct Config {
         const uint64_t normal_blocks = ceil_div(static_cast<uint64_t>(num_ranks) * num_max_tokens_per_rank * num_topk, BLOCK_M);
         const uint32_t ll_tokens = num_max_tokens_per_rank < kNumFastSrcSlotsPerExpert ? num_max_tokens_per_rank : kNumFastSrcSlotsPerExpert;
         const uint64_t ll_blocks = ceil_div(static_cast<uint64_t>(num_ranks) * ll_tokens * num_topk, BLOCK_M / 2);
-        return (normal_blocks > ll_blocks ? normal_blocks : ll_blocks) + (pod_union_phases ? 2 : 1) * (num_experts / num_ranks);
+        return (normal_blocks > ll_blocks ? normal_blocks : ll_blocks) + (pod_union_two_phase ? 2 : 1) * (num_experts / num_ranks);
     }
 
     template <bool kLowLatency>
@@ -213,8 +215,8 @@ struct Config {
     constexpr __aicore__ uint32_t get_combine_window_end(uint32_t block, uint32_t total_blocks, uint32_t phase0_blocks) const {
         const uint32_t end = aligned(block + 1, kNumCompletionMBlocks);
         // AIC 回绕和 AIV1 归还源槽共用结束点。相位内的尾窗可以提前收口。
-        if (pod_union_phases or not kLowLatency) {
-            const uint32_t limit = pod_union_phases and block < phase0_blocks ? phase0_blocks : total_blocks;
+        if (pod_union_two_phase or not kLowLatency) {
+            const uint32_t limit = pod_union_two_phase and block < phase0_blocks ? phase0_blocks : total_blocks;
             return end < limit ? end : limit;
         }
         return end;
@@ -312,7 +314,7 @@ public:
     Buffer<uint32_t> routed_m_block_count{next_offset, 1, kL2SectorBytes};
     Buffer<uint8_t> urma_jetty_cache{next_offset, static_cast<uint64_t>(kNumAICores) * kJettyCacheBytesPerCore, kNumBufferAlignmentBytes};
     // v3 的本 rank 到达计数每轮由 AIC 清零，与当前视图的 shape 无关。
-    Buffer<uint32_t, kL2SectorBytes> pod_phase0_blocks{next_offset, config.pod_union_phases ? 1u : 0u};
+    Buffer<uint32_t, kL2SectorBytes> pod_phase0_blocks{next_offset, config.pod_union_two_phase ? 1u : 0u};
     Buffer<uint32_t, kL2SectorBytes> pod_phase0_drained{next_offset, config.pod_union_sync == PodUnionSync::kV3 ? 1u : 0u};
     Buffer<uint32_t, kL2SectorBytes> pod_v4_schedule_ready{next_offset, config.pod_union_fixed_m ? 1u : 0u};
     // 高位为流量组，低 24 位为当前连续段的结束 block。
@@ -330,7 +332,7 @@ public:
     };
 
     Buffer<uint32_t> expert_src_m_end{next_offset, (config.num_experts / config.num_ranks) * config.src_m_end_gm_stride, kNumBufferAlignmentBytes};
-    Buffer<uint32_t> expert_src_m_stride{next_offset, ((config.pod_union_phases or config.pod_union_fixed_m) ? 2 : 1) * (config.num_experts / config.num_ranks), kL2SectorBytes};
+    Buffer<uint32_t> expert_src_m_stride{next_offset, ((config.pod_union_two_phase or config.pod_union_fixed_m) ? 2 : 1) * (config.num_experts / config.num_ranks), kL2SectorBytes};
     // Per expert/source/slot: weight bits [63:32], source token-topk index [31:0]
     Buffer<uint64_t> src_token_metadata{next_offset, config.num_src_indices, kNumBufferAlignmentBytes};
     Buffer<uint32_t> expert_token_topk_idx{next_offset, config.num_src_indices, kNumBufferAlignmentBytes};

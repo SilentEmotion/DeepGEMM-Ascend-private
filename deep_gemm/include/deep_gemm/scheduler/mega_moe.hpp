@@ -25,22 +25,19 @@ struct ExpertCursor {
     uint32_t src_m_begin = 0;
     uint32_t num_expert_tokens = 0;
     uint32_t num_expert_m_blocks = 0;
-    bool phase_major = kWorkspace.config.pod_union_phases;
+    bool phase_major = kWorkspace.config.pod_union_two_phase;
 
     // Advance the expert cursor and balance its M fracs between M-blocks
     // Return valid rows and optionally write the expert-relative M start
     __aicore__ uint32_t advance_to(__gm__ uint8_t* buffer, uint32_t pool_block_idx, uint32_t* expert_m_begin = nullptr, bool check_metadata = false) {
         constexpr auto& kConfig = kWorkspace.config;
         constexpr uint32_t kNumLocalExperts = kConfig.num_experts / kConfig.num_ranks;
-        if constexpr (kConfig.pod_union_sync == layout::PodUnionSync::kV5) {
-            if (expert_visit == ~uint32_t{0})
-                phase_major = asc_load_dev(kWorkspace.pod_v4_schedule_ready.get_ptr(buffer)) == layout::kPodLagSchedule;
-        }
         while (pool_block_idx >= pool_block_end) {
             const uint32_t next_visit = expert_visit + 1u;
             const uint32_t next_expert = phase_major ? next_visit % kNumLocalExperts : next_visit;
             // Zero means pending when checking metadata; real M-blocks always have valid rows.
-            if (check_metadata and (next_expert >= kNumLocalExperts or asc_load_dev(kWorkspace.progress.metadata_ready.get_ptr(buffer, next_expert % kNumAICores)) == 0))
+            // Early pull (check_metadata=true) is restricted to Phase 0 (next_visit < kNumLocalExperts).
+            if (check_metadata and (next_visit >= kNumLocalExperts or asc_load_dev(kWorkspace.progress.metadata_ready.get_ptr(buffer, next_expert % kNumAICores)) == 0))
                 return 0;
             if (check_metadata)
                 asc_sync_data_barrier(DSB_DDR);
@@ -53,7 +50,12 @@ struct ExpertCursor {
                 const uint32_t source_group = (rank_idx / kGroupRanks) ^ (expert_visit / kNumLocalExperts);
                 first_src_rank = source_group * kGroupRanks;
                 last_src_rank = first_src_rank + kGroupRanks - 1;
-                src_m_begin = first_src_rank ? asc_load_dev(src_m_end_ptr + first_src_rank - 1) & layout::kCountValueMask : 0;
+                if constexpr (kConfig.pod_union_v5) {
+                    // V5 stores independent 0-based prefixes per group so own-group D1 can start before cross-group counts arrive.
+                    src_m_begin = 0;
+                } else {
+                    src_m_begin = first_src_rank ? asc_load_dev(src_m_end_ptr + first_src_rank - 1) & layout::kCountValueMask : 0;
+                }
             }
             num_expert_tokens = (asc_load_dev(src_m_end_ptr + last_src_rank) & layout::kCountValueMask) - src_m_begin;
             num_expert_m_blocks = kConfig.template get_routed_m_blocks<kLowLatency>(num_expert_tokens);
@@ -113,32 +115,13 @@ __aicore__ inline uint32_t combine_window_end(__gm__ uint8_t* buffer, uint32_t b
 
 // 枚举原版 M-block，连续同组的块共用一段，混合块必须限制在 ring 容量内。
 template <const auto& kWorkspace, bool kLowLatency>
-__aicore__ inline uint32_t build_pod_v4_schedule(__gm__ uint8_t* buffer, uint32_t rank_idx, uint32_t routed_blocks) {
+__aicore__ inline uint32_t build_pod_v4_schedule(__gm__ uint8_t* buffer, uint32_t rank_idx) {
     constexpr auto& kConfig = kWorkspace.config;
     constexpr uint32_t kLocalExperts = kConfig.num_experts / kConfig.num_ranks;
     constexpr uint32_t kGroupRanks = kConfig.get_pod_union_group_ranks();
     constexpr uint32_t kMixedLimit = kConfig.get_num_ring_blocks() < layout::kNumCompletionMBlocks ?
         kConfig.get_num_ring_blocks() : layout::kNumCompletionMBlocks;
     const auto segments = kWorkspace.pod_v4_segments.get_ptr(buffer);
-    if constexpr (kConfig.pod_union_sync == layout::PodUnionSync::kV5) {
-        // 两组都能填满原版 M-block 且全部结果能留在 ring，才允许延后 C1。
-        bool full_blocks = routed_blocks <= kConfig.get_num_ring_blocks();
-        uint32_t local_blocks = 0;
-        for (uint32_t expert = 0; expert < kLocalExperts and full_blocks; ++expert) {
-            const auto prefix = kWorkspace.expert_src_m_end.get_ptr(buffer, expert * kConfig.src_m_end_gm_stride);
-            const uint32_t total = asc_load_dev(prefix + kConfig.num_ranks - 1);
-            const uint32_t lower = asc_load_dev(prefix + kGroupRanks - 1);
-            full_blocks = lower % layout::BLOCK_M == 0 and total % layout::BLOCK_M == 0;
-            local_blocks += (rank_idx < kGroupRanks ? lower : total - lower) / layout::BLOCK_M;
-        }
-        if (full_blocks and local_blocks != 0 and local_blocks < routed_blocks) {
-            for (uint32_t i = 0; i < local_blocks; ++i)
-                asc_store_dev(segments + i, local_blocks);
-            for (uint32_t i = local_blocks; i < routed_blocks; ++i)
-                asc_store_dev(segments + i, (1u << 24) | routed_blocks);
-            return layout::kPodLagSchedule;
-        }
-    }
     uint32_t block = 0, begin = 0, traffic = layout::kPodUnionMixed;
     for (uint32_t expert = 0; expert < kLocalExperts; ++expert) {
         const auto prefix = kWorkspace.expert_src_m_end.get_ptr(buffer, expert * kConfig.src_m_end_gm_stride);
@@ -194,9 +177,9 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
                 state.segment_end = asc_load_dev(kWorkspace.pod_v4_segments.get_ptr(buffer, state.segment_begin)) & layout::kCountValueMask;
         }
         const uint32_t routed_begin = kConfig.pod_union_fixed_m ? state.segment_begin :
-            (kConfig.pod_union_phases and state.phase1 ? phase0_blocks : 0);
+            (kConfig.pod_union_two_phase and state.phase1 ? phase0_blocks : 0);
         const uint32_t routed_end = kConfig.pod_union_fixed_m ? state.segment_end :
-            (kConfig.pod_union_phases and not state.phase1 ? phase0_blocks : num_routed_m_blocks);
+            (kConfig.pod_union_two_phase and not state.phase1 ? phase0_blocks : num_routed_m_blocks);
         const uint32_t num_tasks[]{
             domain_task_prefix(routed_end, num_n_blocks[0], domain_idx) - domain_task_prefix(routed_begin, num_n_blocks[0], domain_idx),
             domain_task_prefix(routed_end, num_n_blocks[1], domain_idx) - domain_task_prefix(routed_begin, num_n_blocks[1], domain_idx),
@@ -211,7 +194,7 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
                 continue;
             }
         }
-        if constexpr (kConfig.pod_union_phases) {
+        if constexpr (kConfig.pod_union_two_phase) {
             // 按相位重新铺满 N 方向的发射波，不能跳过上一相位最后一个不满的 wave。
             if (metadata_ready and not state.phase1 and routed_done and shared_l1_base >= num_shared_l1_tasks) {
                 l1_base = l2_base = 0;
