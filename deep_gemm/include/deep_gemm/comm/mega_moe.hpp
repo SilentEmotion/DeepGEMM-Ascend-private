@@ -396,10 +396,11 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                 asc_stcg(kWorkspace.progress.metadata_ready.get_ptr(buffer, thread_idx), layout::kMetadataPrefixesReady);
                 contributed_blocks = kConfig.template get_routed_m_blocks<kLowLatency>(total);
             }
+            // Join every owner's ready-store fence before a different lane
+            // publishes the aggregate. A warp reduction only combines values.
+            asc_threadfence();
+            asc_syncthreads();
             if (thread_idx < kNumThreadsPerWarp) {
-                // Every expert owner releases its ready store before this warp
-                // publishes all arrivals in one update to the shared count line.
-                asc_threadfence();
                 const uint32_t blocks = asc_reduce_add(contributed_blocks);
                 if (thread_idx == 0)
                     asc_atomic_add(kWorkspace.routed_m_block_count.get_ptr(buffer),

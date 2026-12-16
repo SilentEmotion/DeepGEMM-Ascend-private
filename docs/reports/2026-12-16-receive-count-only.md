@@ -157,3 +157,11 @@ timer关闭object 149360 bytes、SHA256 `377e4d68becd06bcb272c80dbb79c373785369b
 后续只读审计确认64卡首个balanced用例repeat 0均有内核完成和输出比较PASS记录；repeat 1提交后发生507015/AICore exception。首个plog错误是AIX_S_ERROR，设备扩展信息为timeout or trap；已保存stdout显示若干卡的`metadata count timeout`读到packed_count=0，rank58还有等待来源count的超时。所有8机comm头实际SHA256均与46173d6相符，自身worker均已退出。原FAIL保留，首轮64条通过记录不能替代全部1024次输出与6144项顺序验证。
 
 首轮内核完成时间在1797405270.699附近，快卡在5270.738附近输出比较通过并提交repeat 1，部分慢卡直到5330.779附近才完成首轮本地输出比较；相差约60秒。输出比较代码只含本地NPU计算与item读回，没有跨卡collective。该时间线支持检查跨卡提交错位与计数等待的相互影响，尚不证明原子归约错误或具体内存顺序缺陷。下一项对照采用未改变内核的9fa1019，保持相同8组×2重复、输出检查和trace流程，只改变已核对的版本及隔离目录/端口，以区分旧路径已有问题与新聚合发布改动。此对照不属于性能验收，不据此更改15 μs门槛。
+
+## 对照通过与发布屏障修复草案
+
+`ep64-bs256-recvcount4-control-correctness` iteration 1返回PASS：未改变内核的9fa1019在相同8组×2重复及三轮trace流程下，64卡正确性与trace回执均PASS，所有节点退出0。该对照把排查重点缩小到46173d6的合并发布改动，但单次对照仍不足以证明具体硬件内存顺序根因。
+
+当前修复将ready之后的threadfence移到全block路径，增加512线程共同参与的syncthreads，再由首warp归约、thread 0发布唯一packed-count更新。这样在把发布职责交给thread 0之前，显式汇合各专家owner的ready-store fence；warp数值归约本身不承担跨线程发布的内存顺序证明。原count/offset写入后的fence与barrier、总数写入至ready之前的fence、epoch、完整payload flag和发送顺序不变。
+
+提交前重新运行接收count、分段packet offset、来源游标及packed-count算术CPU模型，通过。此草案尚未完成CANN目标编译和设备验证；不声称已经修复重复调用超时，也没有未插桩6144样本或正式性能结论。用户要求先将当前代码提交并推送到远端新分支，故以明确保留该验证缺口的实验分支交付，随后继续验证。
