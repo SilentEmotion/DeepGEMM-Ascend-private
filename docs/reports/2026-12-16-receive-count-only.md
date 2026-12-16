@@ -93,3 +93,9 @@ CANN 9.3/dav-3510完整目标内核离线编译、链接通过：timer关闭obje
 任务`ep64-bs256-recvcount2-recovered-traces`从已有文件恢复独立证据：核对扩展和全部runtime manifest文件SHA256，复核64卡全部1024次输出回执及每卡第0、1轮共128份trace的SHA256、packet数量、来源分配和4096项逐core发送先于已记录接收/SwiGLU检查，全部通过。每trace仍为160个MTE、224个URMA、160个MTE barrier，384个唯一4行packet；同机每peer 6个MTE、跨机每peer 2个MTE加4个URMA。第三轮不完整导出不计入此次恢复检查；未重跑NPU，也不将rank-relative计时用于ClockAlign验收。
 
 独立恢复回执保存在绿区`recvcount2-correctness-recovered01/result.json`，与原`recvcount2-correctness01/result.json`的FAIL状态分开保存。后续ClockAlign采集仍须新收齐192份trace、64卡三轮输出及6144个唯一AIV_METADATA样本，并重新验证发送顺序；严格均值<15 μs门槛和正式性能前置条件不变。
+
+## 后续接收寻址实验：保留来源游标
+
+在31cd1b1固定身份的独立ClockAlign任务执行期间，继续准备单独的AIV1寻址优化：同一expert visit跨M-block保留当前来源、来源起始行和count，只有切换expert visit或目标行回退到当前来源之前时才重新从来源0开始；行仍在已缓存区间内时不再读取count。缓存局限于本次内核的AIV1局部状态，未改变Workspace或发送metadata。payload flag未完整到达时仍退还原pipeline credit，同一行重试复用来源区间；全部epoch/data-as-flag检查和weight arrival不变。
+
+`ExpertCursor::advance_to`在本模式按专家顺序处理连续M-block；零token专家被跳过，visit变化触发重新初始化。每个有效行小于该专家已发布总行数，扫描零来源后必然在rank范围内找到非空来源。CPU模型对EP8/16/32/64、tokens 1/15/16/17/128/255/256/512、balanced/集中/不均匀来源，逐行对比独立prefix oracle，包含跨M-block及同一行三次模拟flag重试，通过；同一专家每core累计count加载不超过来源数。未通过目标编译或设备验证，不宣称已消除整核跨度增加，也不将其混入31cd1b1计时身份。

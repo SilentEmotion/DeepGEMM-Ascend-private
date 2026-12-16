@@ -1,6 +1,7 @@
 #include <deep_gemm/layout/mega_moe.hpp>
 #include <deep_gemm/comm/combine_qp_layout.hpp>
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cstdint>
 #include <numeric>
@@ -53,6 +54,10 @@ static void check(uint32_t ranks, uint32_t tokens, uint32_t seed) {
                 prefix[source + 1] = prefix[source] + counts[source][global];
             const uint32_t blocks = workspace.config.get_routed_m_blocks<true>(prefix.back());
             std::vector<uint32_t> seen(prefix.back());
+            std::array<uint32_t, 32> cached_source{}, cached_begin{}, count_loads{};
+            std::array<uint32_t, 32> cached_count;
+            cached_count.fill(counts[0][global]);
+            count_loads.fill(1);
             for (uint32_t block = 0; block < blocks; ++block) {
                 const auto range = l::get_expert_block_rows(prefix.back(), blocks, block);
                 std::vector<uint32_t> lengths(range.end - range.begin);
@@ -82,6 +87,20 @@ static void check(uint32_t ranks, uint32_t tokens, uint32_t seed) {
                         while (row - begin >= counts[cursor][global])
                             begin += counts[cursor++][global];
                         assert(cursor == source && row - begin == slot);
+                        // Retain a source interval across M-blocks. Repeated flag
+                        // retries resolve the same row without another count load.
+                        for (uint32_t retry = 0; retry < 3; ++retry) {
+                            const uint32_t before = count_loads[core];
+                            while (row - cached_begin[core] >= cached_count[core]) {
+                                cached_begin[core] += cached_count[core];
+                                assert(++cached_source[core] < ranks);
+                                cached_count[core] = counts[cached_source[core]][global];
+                                ++count_loads[core];
+                            }
+                            assert(cached_source[core] == source && row - cached_begin[core] == slot);
+                            assert(cached_begin[core] + cached_count[core] == prefix[source + 1]);
+                            if (retry) assert(count_loads[core] == before);
+                        }
                         const uint64_t token = packet * workspace.dispatch_packet_bytes +
                             uint64_t{slot % l::kDispatchChunkRows} * workspace.dispatch_token_stride;
                         assert(token + workspace.dispatch_token_stride <= workspace.dispatch_packet_count * workspace.dispatch_packet_bytes);
@@ -104,6 +123,8 @@ static void check(uint32_t ranks, uint32_t tokens, uint32_t seed) {
                 assert(std::all_of(returned.begin(), returned.end(), [](uint32_t n) { return n == 1; }));
             }
             assert(std::all_of(seen.begin(), seen.end(), [](uint32_t n) { return n == 1; }));
+            assert(std::all_of(count_loads.begin(), count_loads.end(),
+                               [ranks](uint32_t n) { return n <= ranks; }));
         }
     }
 }

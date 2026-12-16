@@ -1559,6 +1559,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         uint32_t src_m_idx = 0;
         uint32_t src_rank_idx = 0;
         uint32_t src_first_rank = 0, src_prefix = 0, src_count = 0;
+        uint32_t count_expert_visit = ~uint32_t{0};
     };
     DispatchPullState pull{.m_idx_in_block = core_idx, .expert = {.rank_idx = rank_idx}};
     // Spans can cross scheduler turns. Only the final store of the unit needs a fence.
@@ -1596,8 +1597,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 return;
             if constexpr (kCountReceive) {
                 pull.expert_m_begin = expert_m_begin;
-                pull.src_rank_idx = 0;
-                pull.src_prefix = 0;
+                // Rows increase across this expert's M-blocks. Keep the source
+                // interval across blocks and payload-flag retries.
+                if (pull.count_expert_visit != pull.expert.expert_visit or
+                        expert_m_begin + core_idx < pull.src_prefix) {
+                    pull.count_expert_visit = pull.expert.expert_visit;
+                    pull.src_rank_idx = 0;
+                    pull.src_prefix = 0;
+                    pull.src_count = asc_load_dev(kWorkspace.expert_recv_stats.get_ptr(
+                        buffer, pull.expert.local_expert_idx));
+                }
             } else {
                 if (expert_m_begin == 0 or (kConfig.pod_union_fixed_m and not lag_enabled)) {
                     pull.src_m_end = kWorkspace.expert_src_m_end.get_ptr(buffer, pull.expert.local_expert_idx * kConfig.src_m_end_gm_stride);
@@ -1651,18 +1660,15 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if constexpr (kCountReceive) {
                 const uint32_t row = pull.expert_m_begin + m_idx_in_block;
                 constexpr uint32_t kLocalExperts = kConfig.num_experts / kConfig.num_ranks;
-                uint32_t count;
-                while (true) {
-                    count = asc_load_dev(kWorkspace.expert_recv_stats.get_ptr(buffer,
-                        pull.src_rank_idx * kLocalExperts + pull.expert.local_expert_idx));
-                    if (row - pull.src_prefix < count)
-                        break;
-                    pull.src_prefix += count;
+                while (row - pull.src_prefix >= pull.src_count) {
+                    pull.src_prefix += pull.src_count;
                     ++pull.src_rank_idx;
+                    pull.src_count = asc_load_dev(kWorkspace.expert_recv_stats.get_ptr(buffer,
+                        pull.src_rank_idx * kLocalExperts + pull.expert.local_expert_idx));
                 }
                 src_rank_idx = pull.src_rank_idx;
                 peer_begin = pull.src_prefix;
-                peer_end = peer_begin + count;
+                peer_end = peer_begin + pull.src_count;
                 src_slot_idx = row - peer_begin;
                 dst = m_idx_in_block;
             } else {
