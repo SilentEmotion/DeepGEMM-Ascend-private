@@ -99,3 +99,13 @@ CANN 9.3/dav-3510完整目标内核离线编译、链接通过：timer关闭obje
 在31cd1b1固定身份的独立ClockAlign任务执行期间，继续准备单独的AIV1寻址优化：同一expert visit跨M-block保留当前来源、来源起始行和count，只有切换expert visit或目标行回退到当前来源之前时才重新从来源0开始；行仍在已缓存区间内时不再读取count。缓存局限于本次内核的AIV1局部状态，未改变Workspace或发送metadata。payload flag未完整到达时仍退还原pipeline credit，同一行重试复用来源区间；全部epoch/data-as-flag检查和weight arrival不变。
 
 `ExpertCursor::advance_to`在本模式按专家顺序处理连续M-block；零token专家被跳过，visit变化触发重新初始化。每个有效行小于该专家已发布总行数，扫描零来源后必然在rank范围内找到非空来源。CPU模型对EP8/16/32/64、tokens 1/15/16/17/128/255/256/512、balanced/集中/不均匀来源，逐行对比独立prefix oracle，包含跨M-block及同一行三次模拟flag重试，通过；同一专家每core累计count加载不超过来源数。未通过目标编译或设备验证，不宣称已消除整核跨度增加，也不将其混入31cd1b1计时身份。
+
+## 31cd1b1完整ClockAlign验收：未达标
+
+`ep64-bs256-recvcount2-aligned-resume`已完成独立采集，64卡三轮输出及192份trace的发送顺序检查通过、全部节点退出0。分析和下载成功，最终仅严格15 μs门槛失败。6144个唯一AIV_METADATA样本均值23.296419 μs、median 22.933500 μs、min 11.977000 μs、max 35.490000 μs、P95 32.095550 μs、标准差5.138598 μs、CV 22.057458%。三轮均值22.991971、26.887719、20.009566 μs，每轮2048样本。
+
+拟合模型放行偏差每轮1 cycle，最大校准误差界3.327、3.323、2.652 μs。插桩kernel span均值398.827672 μs、P95 405.395450 μs、最大409.339000 μs，仍不能代替正式timer关闭profiler task时延。此次协作接收count未显示metadata均值改善，不据单次实验声称显著劣化或把轮间波动归因于某个算术操作。
+
+192份JSON共86663625 bytes，已下载绿区`C:\Users\l00654177\Desktop\URMA技术报告\megamoe\ep64_bs256_31cd1b1_recvcount2_clockalign_timer`，全部SHA256核对，manifest SHA256为`e19855716f400f069b596ca010ff698b13409dfcb6bce7c291ca2754b7267640`。逐卡、逐轮、逐卡逐轮分布及6144个原始core样本保存在该目录的statistics.json和CSV。采集PASS与均值验收FAIL分别保存在`recvcount2-alignedtimer01/result.json`和`recvcount2-aligned-resume01/result.json`，未启动正式性能测试。
+
+AIV1来源游标复用已单独本地提交`334d07580f297150faef4c408d306966b06b44df`，未push。初次构建请求在查找匹配离线脚本时停止，未创建构建目录、未编译或启动NPU；确认旧成功脚本使用Windows扩展路径表达式后，核对原始脚本哈希并规范化，再匹配本地已提交目标脚本哈希，重试准备。构建后仍须通过独立设备正确性和计时，不复用31cd1b1计时结论。
