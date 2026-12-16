@@ -74,6 +74,10 @@
 
 目的为减少6个接收core重复访问、清零同一来源cache line，且同时接收全部64个来源；这是待测假设。新增UB为384 bytes，不改变Workspace、wire format、sender warp分工或AIV_METADATA计时边界。CPU模型增加按来源warp归约与独立expert总数oracle对比，包含零count和来源不均匀路由，通过。目标CANN编译与设备并发/计时尚待验证；不得据CPU模型宣称目标已达成。
 
+协作接收版代码提交`31cd1b13b523f0933655caaa236b4b29254e901c`，仅本地commit，未push。任务`ep64-bs256-recvcount2-build` iteration 1已完成扩展构建、8机部署和50个头文件核对；源码归档SHA256为`b2465c02653927d0fc3ee5f867e649e9aa8e5a0bb15514b3a254df1fe64cf3c2`，扩展为`7b4d36d0e35c1128f9f31b360ce1f3512d7b1f777160db3d20d6c0352adc1410`。运行根目录为`/dev/shm/codex-megamoe-ep64-recvcount2-bs256-20261216`。
+
+CANN 9.3/dav-3510完整目标内核离线编译、链接通过：timer关闭object为149360 bytes、SHA256 `17ab5aa02d5d283e006d97741eb9a44ac9be50b8bcdb6051f38c10a437606afd`；timer开启161648 bytes、SHA256 `3bf2b50a38336dc8cc5cb849017331d1ff8f8b56523159cc4007b6607c5668b1`。均未加载执行；实际设备正确性和6144样本计时由独立的`ep64-bs256-recvcount2-validation`完成，尚待结果。
+
 ## 旧版阶段诊断：仅作优化线索
 
 已完成的阶段诊断复测属于此前`9c12404`版本，不是本接收侧简化版。64卡、每卡3个输出及192份发送顺序trace通过。快照原校验错误地要求有符号clock64绝对值为正，3810个core样本被误判；实际无零快照、无每warp逆序。任务`ep64-bs256-phase03-recovered-analysis`从原始文件重新核对身份、完整性与顺序并恢复统计，没有重跑内核，原采集FAIL回执保留。
