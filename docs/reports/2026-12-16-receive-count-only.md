@@ -125,3 +125,9 @@ CANN 9.3/dav-3510，编译器SHA256仍为`6c1bfec4cee603b62f1d853651ec96b621d8bc
 原发送端本地`dispatch_source_packet_prefix`、rows、source epoch、weight/route内容、packet地址和枚举顺序均保留，跨机前两packet MTE后续URMA、机内全MTE以及完整epoch/data-as-flag检查未改。没有增加GM buffer，也没有改变AIV_METADATA计时边界。接收ready之前不得读取重建offset，payload仍单独等待全部flag；同一epoch的count和offset不跨bank复用。
 
 CPU模型新增32-lane、4个来源组的分段scan，与原发送端逐专家求和oracle逐项比较，涵盖零来源/零专家、非16行整除和不均匀路由；原count归约、来源寻址和Combine分组检查继续通过。该实验尚未通过目标编译或设备验证，不宣称达到15 μs。
+
+## 9fa1019本地packet offset重建构建与334d075状态
+
+本地offset重建提交`9fa1019ab821fa50921c923c8280260fcf7e4ee5`目标构建、8机部署和50头文件核验通过。源码归档SHA256 `7f9bdf45d99014cd7b60619020642e2748c8b64924ce0f1f3694d03c7ad8874f`，扩展SHA256 `674ce152d913442e34200ec63b6fe2e757c56efdcbeadc82628df912d2f14296`。timer关闭object SHA256 `08e762dd431a02cd715f44b4e17aa4380e92733df57b4c89f2d9f0d4c9f8c8f5`、149360 bytes；timer开启 `f42472e019e426414c6c4cfee8f8033a263ae71fa29f1873b86a25be92498b70`、161648 bytes。未加载执行离线object，未宣称15 μs达标。
+
+334d075设备任务在正确性阶段返回非零退出，后续只读审计确认64卡全部8组×2输出回执和三轮trace回执均PASS，192份trace均存在；启动器均记录SIGTERM，现自身worker为0，已查日志无异常。原FAIL保留，先复核文件、另建恢复证据，不将其解释成数值或发送顺序失败。用户要求优先打点路由扫描，故下一设备采集为独立诊断提交486a69f，报告见该诊断分支`docs/reports/2026-12-16-route-scan-profile.md`；334d075和9fa1019未插桩版本的6144样本验收仍待完成。
