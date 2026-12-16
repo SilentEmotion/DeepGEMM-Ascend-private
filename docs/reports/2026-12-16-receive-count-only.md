@@ -109,3 +109,9 @@ CANN 9.3/dav-3510完整目标内核离线编译、链接通过：timer关闭obje
 192份JSON共86663625 bytes，已下载绿区`C:\Users\l00654177\Desktop\URMA技术报告\megamoe\ep64_bs256_31cd1b1_recvcount2_clockalign_timer`，全部SHA256核对，manifest SHA256为`e19855716f400f069b596ca010ff698b13409dfcb6bce7c291ca2754b7267640`。逐卡、逐轮、逐卡逐轮分布及6144个原始core样本保存在该目录的statistics.json和CSV。采集PASS与均值验收FAIL分别保存在`recvcount2-alignedtimer01/result.json`和`recvcount2-aligned-resume01/result.json`，未启动正式性能测试。
 
 AIV1来源游标复用已单独本地提交`334d07580f297150faef4c408d306966b06b44df`，未push。初次构建请求在查找匹配离线脚本时停止，未创建构建目录、未编译或启动NPU；确认旧成功脚本使用Windows扩展路径表达式后，核对原始脚本哈希并规范化，再匹配本地已提交目标脚本哈希，重试准备。构建后仍须通过独立设备正确性和计时，不复用31cd1b1计时结论。
+
+## 334d075目标构建：通过
+
+`ep64-bs256-recvcount3-build` iteration 2完成隔离构建、8机部署、50个头文件核验及timer开/关目标编译链接。源码归档SHA256为`3bb02e7fca7f170300e3719b15cfb65e0d9c061ae2645ae15ae70a66e37df28a`，扩展SHA256为`010df2d503178bae914bd3e8b668a7f3c3b48636e7cb1b3a594a729728106150`，运行根目录`/dev/shm/codex-megamoe-ep64-recvcount3-bs256-20261216`。修改后主内核头SHA256为`81320470da5422ff84423ea6f0f3a6c96bed5380822ce4234251f2a9ae8a67e3`，comm/layout头保持31cd1b1身份。
+
+CANN 9.3/dav-3510，编译器SHA256仍为`6c1bfec4cee603b62f1d853651ec96b621d8bce572c4ff8e4063ca2c2ae32b25`。timer关闭object 149360 bytes、SHA256 `c5da34bbe70bb5e07717a5bdb0223b685a722cc6055cfb49b0f00165007e8eda`，timer开启161648 bytes、SHA256 `77d5875197f6e71f4300792841bb543757c324f51491363411084e80c2f7d982`。离线object未加载设备，构建阶段未启动NPU工作。独立设备验证由`ep64-bs256-recvcount3-validation`执行，不能据构建PASS宣称正确性或15 μs达标。
