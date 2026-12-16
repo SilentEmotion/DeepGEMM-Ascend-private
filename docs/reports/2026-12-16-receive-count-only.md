@@ -31,4 +31,20 @@
 
 正式性能timer关闭，按AllReduce→一次同步→20次`[20000,30000]` BF16 exp→连续30次MegaMoE，原始profiler记录逐kernel/task取后25次；连续窗口不增加同步、读回或辅助算子。
 
-当前新版本尚未进行CANN编译及设备验证。已有阶段诊断复测`ep64-bs256-countmeta-phase-resume03`属于此前9c12404版本，结果与本版本分开记录，不重复启动或冒充本版本验证。
+## 构建与离线目标编译：通过
+
+任务`ep64-bs256-recvcount-build` iteration 4完成扩展构建、8机部署及50个头文件身份核对。源码归档SHA256为`746f90d0540b82b5cd7c9d9a5a2675a1d4cdd25cd37a9325dcf748ca6b5b5b8d`，扩展SHA256为`2711f539946f691030e4de414da881016d185a8286b58dc14d7dc2934f686545`。代码身份为本地commit `32cedd0b99f461f9651bfac9a9e66e3c14ab4d83`，未push；绿区从核验过的d6992f3归档在隔离目录应用变更，三个修改头文件均核对蓝区commit的逐文件SHA256，其他运行源码沿用归档。
+
+运行根目录为`/dev/shm/codex-megamoe-ep64-recvcount-bs256-20261216`。CANN 9.3、dav-3510、原JIT编译选项下，完整目标内核timer关闭和开启均编译链接通过，未加载执行。对应object SHA256分别为`173bf55dd3d7f834703a983671068b77ff9e326d94dbaec97f3e14a3b68ac519`和`6e447c61baaee8072f38973e8117843838d74329a303de1b891f966a0210292b`，大小148616和160904 bytes；编译器SHA256为`6c1bfec4cee603b62f1d853651ec96b621d8bce572c4ff8e4063ca2c2ae32b25`。证据在绿区`recvcount-build04/completed.json`与`recvcount-offline-jit01/result.json`。
+
+此前三次准备均在编译前停止：Git工作区检查失败、Windows归档解压长路径限制、扩展路径前缀重复添加。随后从SHA256已核对的原始归档准备，扩展路径转换改为幂等，保留此前失败目录。没有把这些准备失败算作内核正确性失败。
+
+`ep64-bs256-recvcount-correctness` iteration 2已进入执行，尚未返回完成结果；首次依赖任务因构建前置失败停止，未启动NPU工作。构建通过尚不证明设备正确性或耗时达标。
+
+## 旧版阶段诊断：仅作优化线索
+
+已完成的阶段诊断复测属于此前`9c12404`版本，不是本接收侧简化版。64卡、每卡3个输出及192份发送顺序trace通过。快照原校验错误地要求有符号clock64绝对值为正，3810个core样本被误判；实际无零快照、无每warp逆序。任务`ep64-bs256-phase03-recovered-analysis`从原始文件重新核对身份、完整性与顺序并恢复统计，没有重跑内核，原采集FAIL回执保留。
+
+6144个诊断AIV_METADATA样本均值28.805263 μs、P95 32.694950 μs、最大36.992000 μs；该分支有额外阶段写入，不用于最终验收。count owner core 0–5的首warp在count接收/规约区间占其VF span均值55.50%，其余core在global-ready等待区间占58.56%。weight发布通常早于global-ready完成。区间包含通信等待、规约和诊断记录，不能解释成纯算术耗时，也不把不同core/warp的并行区间相加；原始SIMT clock64仅报周期，不转换成系统时间μs。
+
+192份阶段JSON共18555619 bytes，已下载绿区`C:\Users\l00654177\Desktop\URMA技术报告\megamoe\ep64_bs256_9c12404_metadata_phases_retry03`，全部SHA256核对；manifest SHA256为`f2aa5a64416c981200fdef23731470a8d1922b33374353b43fce18361cee9c2a`。
