@@ -80,3 +80,9 @@
 已有 `latest_evmeta_d6992f3_urma.txt` 指向 `run-evmeta-d6992f3-urma-20261217_015232`，核查时没有任何 rank metadata，无法提供完整的同配置对照。
 
 本次验证支持“相关核心源码相同”及“native 模式可取得这组较低时长”，没有推翻 write Dispatch + URMA Combine 目标配置下 22.189053 μs 的记录，也没有建立该目标配置已达到 16 μs 或通过 <20 μs 验收的证据。native 数据的数值复核不替代目标配置的正确性、发送顺序及正式 timer 关闭性能验证。
+
+## 后续单开关对照
+
+按用户要求复用我们的 e7e6fd0 运行包，保留 URMA Combine 和 PACKED_COMBINE，仅关闭 write Dispatch，完成 64 卡 1024 次正确性检查及三轮 ClockAlign 采集。6144 个 AIV_METADATA 样本均值为 **16.552896 μs**、P95 **24.161850 μs**、最大值 **30.785000 μs**。该结果说明保留两项 Combine 开关也能取得约 16 μs 的均值；此前差异不能笼统归因于 Combine 开启。
+
+采集后的校验脚本误将 AIV0 轨道设为 core*6，导致原采集进程 FAIL；原始 192 份 JSON/CSV、全部输出比较和 ClockAlign 记录完整。修正为 core*6+1 后逐项离线复核并保存证据，没有重跑内核，原进程失败状态保留。完整配置、逐卡/逐轮分布、证据哈希和结论边界见[单开关对照报告](2026-12-17-native-dispatch-urma-combine-control.md)。write Dispatch 开启配置的原验收结论不变，正式 timer 关闭性能仍未采集。
