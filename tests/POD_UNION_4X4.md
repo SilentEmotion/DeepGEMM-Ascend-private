@@ -36,8 +36,8 @@
 
 `union_sync='v5'` 将 Metadata 也彻底拆分为 **Phase A（仅本组 32P）** 与 **Phase B（仅跨组 32P）**，不需要 `pod_v4_segments` 和 core 0 串行建调度表：
 
-1. **Phase A（`M1 + D1`，仅本组 32P）**：`AIV0` 的 `build_metadata` VF 本地一次扫描 `topk_idx` 缓存全部专家的发送路由（`expert_send_meta` + `expert_token_topk_idx` + 本地 `token_dst_metadata`），但**只向本组 32P 发送** `expert_recv_count` / `fast_src_metadata`，并**只等待本组 32P 计数**。本组前缀建完即发布 `kMetadataPrefixesReady` 启动 `D1` 早拉；`pod_phase0_blocks` 汇总后 `AIV0` 立即退出 VF，唤醒 `AIC` 和 `AIV0` 权重流水提前进入 Phase A 路由 GMM 计算，不再被跨组 metadata 阻塞。
-2. **Phase B（`M2 + D2`，仅跨组 32P，与 Phase A GMM 并发）**：本 rank 32 个 `AIV1` 全部排空 `D1`（`pod_phase0_drained == 32`）后，32 个 `AIV1` 均分跨组专家在主循环内非阻塞发送跨组 `M2`（`expert_recv_count` + `fast_src_metadata`），`0..kNumExpertsPerRank-1` 号 `AIV1` 非阻塞接收跨组 32P 计数并汇总写入 `routed_m_block_count`。`M2` 汇总后立即拉取 `D2`，`AIC`/`AIV0` 做完 Phase A GMM 后无缝衔接 Phase B GMM。
+1. **Phase A（`M1 + D1`，仅本组 32P）**：`AIV0` 的 `build_metadata` VF 本地一次扫描 `topk_idx` 缓存全部专家的发送路由（`expert_send_meta` + `expert_token_topk_idx` + 本地 `token_dst_metadata`），但**只向本组 32P 发送** `expert_recv_count` / `fast_src_metadata`，并**只等待本组 32P 计数**。本组前缀建完即发布 `kMetadataPrefixesReady` 启动全量 Phase 0 的 `D1` 早拉；`pod_phase0_blocks` 汇总后 `AIV0` 立即退出 VF，唤醒 `AIC` 和 `AIV0` 权重流水提前进入 Phase A 路由 GMM 计算。
+2. **Phase B（`M2` 藏入 D1 尾部 + `D2`，无跨核屏障）**：`AIV1` 优先把本核 `D1` 全部 MTE2/MTE3 指令下发完后，**不先排空 D1 的 MTE2/MTE3，也不做 32 核屏障**，立刻按同核归属（各核发送各自 AIV0 缓存的跨组专家，本地缓存读）在 `PIPE_S` 发出跨组 `M2`，与在途的 `D1` DMA 尾部并行重叠；`0..kNumExpertsPerRank-1` 号 `AIV1` 在 `metadata_ready` 后即以无队头阻塞 bitmask 轮询本地跨组 `recv_count` 并汇总写入 `routed_m_block_count`。待 `M2` 汇总完成且本核 `D1` 排空后再进入 `D2`，`AIC`/`AIV0` 做完 Phase A GMM 后无缝衔接 Phase B GMM。
 3. **Combine（`C1 → C2`）与 >48 块安全回退**：
    - 总 routed M-block 数不超过 48 槽 ring（涵盖 M128 下 BS ≤ 1024 balanced 及多数 skew 场景）时，严格按 **M1+D1 → 排空 → M2+D2 → 排空 → C1 → 排空 → C2** 执行，全程任意时刻单卡仅与单一 32P 组通信；空阶段自动跳过冗余排空。
    - 超过 48 槽 ring（如 BS2048 或极端 skew）时，若 `phase0_blocks <= 48` 则在 `M2` 完成后先排空 `C1` 再跑 `D2/C2`，若 `phase0_blocks > 48` 则 Phase A 内允许 `D1/C1` 窗口回绕、排空后再发 `M2` 进入 `D2/C2`，同样严格不混组、无死锁。

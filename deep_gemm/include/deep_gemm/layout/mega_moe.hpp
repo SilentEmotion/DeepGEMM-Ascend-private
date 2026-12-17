@@ -313,9 +313,9 @@ public:
     Buffer<uint64_t> fast_src_metadata{next_offset, 2 * kFastSrcMetadataBankElems, kNumBufferAlignmentBytes};
     Buffer<uint32_t> routed_m_block_count{next_offset, 1, kL2SectorBytes};
     Buffer<uint8_t> urma_jetty_cache{next_offset, static_cast<uint64_t>(kNumAICores) * kJettyCacheBytesPerCore, kNumBufferAlignmentBytes};
-    // v3/v5 的本 rank 到达计数每轮由 AIC 清零，与当前视图的 shape 无关。
+    // v3 的本 rank 到达计数每轮由 AIC 清零，与当前视图的 shape 无关。
     Buffer<uint32_t, kL2SectorBytes> pod_phase0_blocks{next_offset, config.pod_union_two_phase ? 1u : 0u};
-    Buffer<uint32_t, kL2SectorBytes> pod_phase0_drained{next_offset, (config.pod_union_sync == PodUnionSync::kV3 or config.pod_union_v5) ? 1u : 0u};
+    Buffer<uint32_t, kL2SectorBytes> pod_phase0_drained{next_offset, config.pod_union_sync == PodUnionSync::kV3 ? 1u : 0u};
     Buffer<uint32_t, kL2SectorBytes> pod_v4_schedule_ready{next_offset, config.pod_union_fixed_m ? 1u : 0u};
     // 高位为流量组，低 24 位为当前连续段的结束 block。
     Buffer<uint32_t> pod_v4_segments{next_offset, config.pod_union_fixed_m ? num_max_progress_blocks : 0u, kL2SectorBytes};
