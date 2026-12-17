@@ -22,8 +22,6 @@ static_assert(kV5Workspace.config.pod_union_two_phase && kV5Workspace.config.pod
 static_assert(kV5Workspace.pod_phase0_blocks.offset == kV2Workspace.pod_phase0_blocks.offset);
 static_assert(kV5Workspace.progress.blocks.offset == kV2Workspace.progress.blocks.offset);
 static_assert(kV5Workspace.num_max_progress_blocks == kV2Workspace.num_max_progress_blocks);
-static_assert(kV5Workspace.expert_send_meta.offset >= kV5Workspace.expert_src_m_stride.offset);
-static_assert(kV5Workspace.src_token_metadata.offset > kV5Workspace.expert_send_meta.offset);
 constexpr layout::Workspace kDefaultWorkspace{{64, 384, 1, 2304, 6, 5120, 2304}};
 constexpr layout::Workspace kEP32Workspace{
     {32, 192, 1, 2304, 6, 5120, 2304, layout::PodUnionSync::kV3}};
@@ -311,87 +309,6 @@ static void check_v5_schedule_case(uint32_t bs, bool skew, uint32_t rank,
     assert(block == total_blocks);
 
     test_task_order<kTestWorkspace>(phase0_blocks, total_blocks);
-
-    // Two-stage metadata task scheduling (V5): run Phase 0 with phase1_ready=false, pause at kNone
-    // before SharedLinear2, then release Phase 1 with phase1_ready=true and verify exact single coverage.
-    {
-        constexpr uint32_t kSharedTokens = 1024;
-        constexpr uint32_t kSharedBlocks = kSharedTokens / layout::BLOCK_M;
-        const std::array<uint32_t, 4> widths{
-            config.get_num_linear1_n_blocks(), config.get_num_linear2_n_blocks(),
-            config.get_num_shared_linear1_n_blocks(), config.get_num_linear2_n_blocks()};
-        std::array<std::vector<int>, 4> seen;
-        for (size_t i = 0; i < seen.size(); ++i)
-            seen[i].resize(widths[i] * (i < 2 ? total_blocks : kSharedBlocks));
-        std::array<std::vector<int>, 2> aiv0_seen;
-        for (size_t i = 0; i < 2; ++i)
-            aiv0_seen[i].resize(widths[i] * total_blocks);
-
-        for (uint32_t core = 0; core < kNumAICores; ++core) {
-            sched::LinearTaskState state;
-            bool phase1_ready = false;
-            bool saw_shared_l2 = false;
-            while (true) {
-                sched::BlockPhase phase;
-                const uint32_t active_total = phase1_ready ? total_blocks : phase0_blocks;
-                const uint32_t task = sched::take_linear_task<kTestWorkspace, true>(
-                    kSharedTokens, active_total, state, core, phase, true, phase0_blocks, nullptr, phase1_ready);
-                if (phase == sched::BlockPhase::kNone) {
-                    assert(!phase1_ready && !saw_shared_l2);
-                    phase1_ready = true;
-                    continue;
-                }
-                if (phase == sched::BlockPhase::kDone) {
-                    assert(phase1_ready);
-                    break;
-                }
-                const uint32_t i = static_cast<uint32_t>(phase) - 1;
-                assert(task < seen[i].size());
-                ++seen[i][task];
-                if (i < 2) {
-                    const uint32_t b = task / widths[i];
-                    assert(!saw_shared_l2);
-                    if (!phase1_ready)
-                        assert(b < phase0_blocks);
-                    else
-                        assert(b >= phase0_blocks);
-                } else if (phase == sched::BlockPhase::kSharedLinear2) {
-                    assert(phase1_ready);
-                    saw_shared_l2 = true;
-                }
-            }
-
-            // AIV0 weight pipeline state skips shared tasks and pauses at kNone between Phase 0 and Phase 1.
-            sched::LinearTaskState aiv0_state{{0, 0, ~0u, ~0u}};
-            bool aiv0_p1 = false;
-            while (true) {
-                sched::BlockPhase phase;
-                const uint32_t active_total = aiv0_p1 ? total_blocks : phase0_blocks;
-                const uint32_t task = sched::take_linear_task<kTestWorkspace, true>(
-                    kSharedTokens, active_total, aiv0_state, core, phase, true, phase0_blocks, nullptr, aiv0_p1);
-                if (phase == sched::BlockPhase::kNone) {
-                    assert(!aiv0_p1);
-                    aiv0_p1 = true;
-                    continue;
-                }
-                if (phase == sched::BlockPhase::kDone) {
-                    assert(aiv0_p1);
-                    break;
-                }
-                const uint32_t i = static_cast<uint32_t>(phase) - 1;
-                assert(i < 2 && task < aiv0_seen[i].size());
-                const uint32_t b = task / widths[i];
-                assert(aiv0_p1 ? b >= phase0_blocks : b < phase0_blocks);
-                ++aiv0_seen[i][task];
-            }
-        }
-        for (const auto& tasks : seen)
-            for (int count : tasks)
-                assert(count == 1);
-        for (const auto& tasks : aiv0_seen)
-            for (int count : tasks)
-                assert(count == 1);
-    }
 
     const bool lag_enabled = total_blocks <= config.get_num_ring_blocks();
     if (lag_enabled) {

@@ -161,8 +161,7 @@ template <const auto& kWorkspace, bool kLowLatency>
 __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t num_routed_m_blocks,
                                             LinearTaskState& state, uint32_t core_idx,
                                             BlockPhase& block_phase, bool metadata_ready = true,
-                                            uint32_t phase0_blocks = 0, __gm__ uint8_t* buffer = nullptr,
-                                            bool phase1_ready = true) {
+                                            uint32_t phase0_blocks = 0, __gm__ uint8_t* buffer = nullptr) {
     constexpr auto& kConfig = kWorkspace.config;
     constexpr uint32_t num_n_blocks[]{
         kConfig.get_num_linear1_n_blocks(), kConfig.get_num_linear2_n_blocks(),
@@ -198,10 +197,6 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
         if constexpr (kConfig.pod_union_two_phase) {
             // 按相位重新铺满 N 方向的发射波，不能跳过上一相位最后一个不满的 wave。
             if (metadata_ready and not state.phase1 and routed_done and shared_l1_base >= num_shared_l1_tasks) {
-                if (not phase1_ready) {
-                    block_phase = BlockPhase::kNone;
-                    return ~uint32_t{0};
-                }
                 l1_base = l2_base = 0;
                 state.phase1 = true;
                 continue;

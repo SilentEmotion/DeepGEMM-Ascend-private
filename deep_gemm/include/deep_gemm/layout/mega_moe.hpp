@@ -333,8 +333,6 @@ public:
 
     Buffer<uint32_t> expert_src_m_end{next_offset, (config.num_experts / config.num_ranks) * config.src_m_end_gm_stride, kNumBufferAlignmentBytes};
     Buffer<uint32_t> expert_src_m_stride{next_offset, ((config.pod_union_two_phase or config.pod_union_fixed_m) ? 2 : 1) * (config.num_experts / config.num_ranks), kL2SectorBytes};
-    // V5 caches per-expert (return_base << 32) | send_count in Phase A for AIV1 Phase B metadata sends.
-    Buffer<uint64_t> expert_send_meta{next_offset, config.pod_union_v5 ? config.num_experts : 0u, kL2SectorBytes};
     // Per expert/source/slot: weight bits [63:32], source token-topk index [31:0]
     Buffer<uint64_t> src_token_metadata{next_offset, config.num_src_indices, kNumBufferAlignmentBytes};
     Buffer<uint32_t> expert_token_topk_idx{next_offset, config.num_src_indices, kNumBufferAlignmentBytes};
