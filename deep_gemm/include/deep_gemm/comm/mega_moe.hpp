@@ -30,6 +30,21 @@ __simt_callee__ __aicore__ constexpr uint32_t get_src_m_stride(uint32_t num_toke
     }
 }
 
+__aicore__ constexpr uint32_t get_src_m_stride_scalar(uint32_t num_tokens, uint32_t num_src_ranks) {
+    if (num_src_ranks <= 1)
+        return 1;
+    for (uint32_t stride = (num_tokens + num_src_ranks - 1) / num_src_ranks;; ++ stride) {
+        uint32_t a = stride, b = num_tokens;
+        while (b != 0) {
+            const uint32_t remainder = a % b;
+            a = b;
+            b = remainder;
+        }
+        if (a == 1)
+            return stride;
+    }
+}
+
 // The predicate may advance work; true means the wait is complete
 template <typename pred_t, typename print_timeout_t>
 __aicore__ __forceinline__ void wait_until(const pred_t& pred, const print_timeout_t& print_timeout) {
@@ -104,6 +119,9 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                      __gm__ int64_t* timer_data, int64_t metadata_epoch) {
     constexpr auto& kConfig = kWorkspace.config;
     constexpr uint32_t kNumExpertsPerRank = kConfig.num_experts / kConfig.num_ranks;
+    constexpr uint32_t kGroupRanks = kConfig.get_pod_union_group_ranks();
+    static_assert(not kConfig.pod_union_v5 or (kLowLatency and kNumExpertsPerRank <= kNumAICores));
+    const uint32_t own_group = rank_idx / kGroupRanks;
     constexpr uint32_t kNumCountsPerSector = kL2SectorBytes / sizeof(uint32_t);
     // Cover destination ranks and one expert per sending thread group, within the core budget.
     const uint32_t num_metadata_cores = min(max(kConfig.num_ranks, simt::ceil_div(kConfig.num_experts, kNumCountsPerSector)), kNumAICores);
@@ -152,6 +170,10 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             // In URMA sentinel mode, expert_recv_count, fast_src_metadata, and combine_input are all double-buffered by
             // (epoch & 1), so steady-state metadata_reusable=true needs zero cross-rank peer-epoch polling.
             for (uint32_t peer_idx = dst_rank_begin + thread_idx; not metadata_reusable and peer_idx < dst_rank_end; peer_idx += kNumThreadsPerWarp) {
+                if constexpr (kConfig.pod_union_v5) {
+                    if (peer_idx / kGroupRanks != own_group)
+                        continue;
+                }
                 const auto peer_base = layout::SymBuffer::map(buffer, peer_idx, ub_offsets);
                 const auto peer_epoch_ptr = reinterpret_cast<__gm__ volatile uint64_t*>(&kWorkspace.retired.get_ptr(peer_base)->epoch);
                 DG_SIMT_WAIT_UNTIL(*peer_epoch_ptr >= next_epoch - 1,
@@ -212,7 +234,12 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         }
         const auto send_counts = [&]() __aicore__ __simt_callee__ {
             for (uint32_t expert_idx = expert_begin + thread_idx; expert_idx < expert_end; expert_idx += layout::kNumDispatchThreads) {
-                const auto remote_base = layout::SymBuffer::map(buffer, expert_idx / kNumExpertsPerRank, ub_offsets);
+                const uint32_t dst_rank_idx = expert_idx / kNumExpertsPerRank;
+                if constexpr (kConfig.pod_union_v5) {
+                    if (dst_rank_idx / kGroupRanks != own_group)
+                        continue;
+                }
+                const auto remote_base = layout::SymBuffer::map(buffer, dst_rank_idx, ub_offsets);
                 asc_stcg(kWorkspace.expert_recv_count.get_ptr(remote_base,
                     meta_bank * layout::kNumMaxExperts + kConfig.get_expert_recv_idx(rank_idx, expert_idx % kNumExpertsPerRank)),
                     layout::kCountArrivalBit | ub_expert_send_count[expert_idx]);
@@ -231,14 +258,33 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                 assert(num_send_tokens <= layout::kNumFastSrcSlotsPerExpert);
             const uint32_t dst_rank_idx = expert_idx / kNumExpertsPerRank;
             const uint32_t local_expert_idx = expert_idx % kNumExpertsPerRank;
-            const auto remote_base = layout::SymBuffer::map(buffer, dst_rank_idx, ub_offsets);
+            const bool send_remote = not kConfig.pod_union_v5 or (dst_rank_idx / kGroupRanks == own_group);
+            const auto remote_base = send_remote ? layout::SymBuffer::map(buffer, dst_rank_idx, ub_offsets) : nullptr;
             const auto token_topk_idx_ptr = expert_token_topk_idx + static_cast<uint64_t>(expert_idx) * kConfig.num_src_slots_per_expert;
 
 #if DEEP_GEMM_PACKED_COMBINE
             uint32_t return_base = expert_begin == 0 ? 0 : ub_expert_send_count[0];
             for (uint32_t e = expert_begin; e < expert_idx; ++e)
                 return_base += ub_expert_send_count[e];
+#else
+            constexpr uint32_t return_base = 0;
 #endif
+            if constexpr (kConfig.pod_union_v5) {
+                if (not send_remote) {
+                    if (lane_idx == 0)
+                        asc_stcg(kWorkspace.expert_send_meta.get_ptr(buffer, expert_idx),
+                                 (static_cast<uint64_t>(return_base) << 32) | num_send_tokens);
+#if DEEP_GEMM_PACKED_COMBINE
+                    // Populate local return-row mapping now; remote M2 metadata will be sent by AIV1 after D1 drains.
+                    for (uint32_t slot_idx = lane_idx; slot_idx < num_send_tokens; slot_idx += kNumThreadsPerWarp) {
+                        const uint32_t token_topk_idx = token_topk_idx_ptr[slot_idx];
+                        asc_stcg(kWorkspace.token_dst_metadata.get_ptr(buffer, token_topk_idx),
+                                 (dst_rank_idx << 24) | (return_base + slot_idx));
+                    }
+#endif
+                    continue;
+                }
+            }
             // Ship route weights with indices to avoid per-route remote Scalar reads
             for (uint32_t slot_idx = lane_idx; slot_idx < num_send_tokens; slot_idx += kNumThreadsPerWarp) {
                 const uint32_t token_topk_idx = token_topk_idx_ptr[slot_idx];
@@ -261,6 +307,8 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                     (static_cast<uint64_t>(weight_bits) << 32) | (kLowLatency ? layout::kRecordArrivalBit : 0) | route);
             }
         }
+        if constexpr (kConfig.pod_union_v5)
+            asc_threadfence();
         if constexpr (not kLowLatency) {
             if (core_idx != 0 and thread_idx == 0)
                 DG_SIMT_WAIT_UNTIL(*reinterpret_cast<__gm__ volatile uint64_t*>(kWorkspace.dispatch_epoch.get_ptr(buffer)) >= next_epoch,
@@ -287,58 +335,46 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
     for (uint32_t local_expert_idx = core_idx; thread_idx < kNumThreadsPerWarp and local_expert_idx < kNumExpertsPerRank; local_expert_idx += kNumAICores) {
         const auto src_m_end_ptr = kWorkspace.expert_src_m_end.get_ptr(buffer, local_expert_idx * kConfig.src_m_end_gm_stride);
         if constexpr (kConfig.pod_union_v5) {
-            // V5 scans own group first with independent 0-based prefixes per group so AIV1 can start D1 early.
-            constexpr uint32_t kGroupRanks = kConfig.get_pod_union_group_ranks();
-            const uint32_t own_group = rank_idx / kGroupRanks;
-            uint32_t total_expert_tokens = 0;
-            for (uint32_t phase = 0; phase < 2; ++ phase) {
-                const uint32_t group = own_group ^ phase;
-                const uint32_t group_first = group * kGroupRanks;
-                uint32_t carry = 0, group_sources = 0;
-                for (uint32_t offset = 0; offset < kGroupRanks; offset += kNumThreadsPerWarp) {
-                    const uint32_t in_group = offset + thread_idx;
-                    uint32_t prefix = 0;
-                    if (in_group < kGroupRanks) {
-                        const uint32_t src_rank_idx = group_first + in_group;
-                        const auto recv_count_ptr = reinterpret_cast<__gm__ volatile uint32_t*>(
-                            kWorkspace.expert_recv_count.get_ptr(buffer,
-                                meta_bank * layout::kNumMaxExperts + kConfig.get_expert_recv_idx(src_rank_idx, local_expert_idx)));
-                        DG_SIMT_WAIT_UNTIL((prefix = *recv_count_ptr) != 0,
-                            __asc_simt_vf::printf("MegaMoE source count timeout: core=%u expert=%u source=%u\n", core_idx, local_expert_idx, src_rank_idx));
-                        *recv_count_ptr = 0;
-                        prefix &= layout::kCountValueMask;
-                        *kWorkspace.expert_recv_stats.get_ptr(buffer, src_rank_idx * kNumExpertsPerRank + local_expert_idx) = prefix;
-                    }
-                    const uint32_t nonempty = (in_group < kGroupRanks and prefix != 0) ? 1u : 0u;
-                    group_sources += asc_reduce_add(nonempty);
-                    #pragma unroll
-                    for (uint32_t lane_offset = 1; lane_offset < kNumThreadsPerWarp; lane_offset *= 2) {
-                        const uint32_t previous = asc_shfl_up(prefix, lane_offset);
-                        if (thread_idx >= lane_offset)
-                            prefix += previous;
-                    }
-                    prefix += carry;
-                    carry = asc_shfl(prefix, kNumThreadsPerWarp - 1);
-                    if (in_group < kGroupRanks)
-                        src_m_end_ptr[group_first + in_group] = prefix;
+            // V5 Phase A only receives own-group 32P counts and exits VF immediately; Phase B runs on AIV1 after D1 drains.
+            const uint32_t group_first = own_group * kGroupRanks;
+            uint32_t carry = 0, group_sources = 0;
+            for (uint32_t offset = 0; offset < kGroupRanks; offset += kNumThreadsPerWarp) {
+                const uint32_t in_group = offset + thread_idx;
+                uint32_t prefix = 0;
+                if (in_group < kGroupRanks) {
+                    const uint32_t src_rank_idx = group_first + in_group;
+                    const auto recv_count_ptr = reinterpret_cast<__gm__ volatile uint32_t*>(
+                        kWorkspace.expert_recv_count.get_ptr(buffer,
+                            meta_bank * layout::kNumMaxExperts + kConfig.get_expert_recv_idx(src_rank_idx, local_expert_idx)));
+                    DG_SIMT_WAIT_UNTIL((prefix = *recv_count_ptr) != 0,
+                        __asc_simt_vf::printf("MegaMoE source count timeout: core=%u expert=%u source=%u\n", core_idx, local_expert_idx, src_rank_idx));
+                    *recv_count_ptr = 0;
+                    prefix &= layout::kCountValueMask;
+                    *kWorkspace.expert_recv_stats.get_ptr(buffer, src_rank_idx * kNumExpertsPerRank + local_expert_idx) = prefix;
                 }
-                if (thread_idx == 0) {
-                    *kWorkspace.expert_src_m_stride.get_ptr(buffer, phase * kNumExpertsPerRank + local_expert_idx) =
-                        get_src_m_stride(carry, group_sources);
-                    const uint32_t phase_blocks = kConfig.template get_routed_m_blocks<kLowLatency>(carry);
-                    if (phase == 0)
-                        contributed_phase0_blocks += phase_blocks;
-                    num_contributed_m_blocks += phase_blocks;
-                    total_expert_tokens += carry;
+                const uint32_t nonempty = (in_group < kGroupRanks and prefix != 0) ? 1u : 0u;
+                group_sources += asc_reduce_add(nonempty);
+                #pragma unroll
+                for (uint32_t lane_offset = 1; lane_offset < kNumThreadsPerWarp; lane_offset *= 2) {
+                    const uint32_t previous = asc_shfl_up(prefix, lane_offset);
+                    if (thread_idx >= lane_offset)
+                        prefix += previous;
                 }
-                if (phase == 0 and kNumExpertsPerRank <= kNumAICores) {
-                    asc_threadfence();
-                    if (thread_idx == 0)
-                        asc_stcg(kWorkspace.progress.metadata_ready.get_ptr(buffer, core_idx), layout::kMetadataPrefixesReady);
-                }
+                prefix += carry;
+                carry = asc_shfl(prefix, kNumThreadsPerWarp - 1);
+                if (in_group < kGroupRanks)
+                    src_m_end_ptr[group_first + in_group] = prefix;
             }
-            if (thread_idx == 0 and cumulative_local_expert_recv_stats != nullptr)
-                asc_atomic_add(cumulative_local_expert_recv_stats + local_expert_idx, static_cast<int32_t>(total_expert_tokens));
+            if (thread_idx == 0) {
+                *kWorkspace.expert_src_m_stride.get_ptr(buffer, local_expert_idx) =
+                    get_src_m_stride(carry, group_sources);
+                contributed_phase0_blocks += kConfig.template get_routed_m_blocks<kLowLatency>(carry);
+                if (cumulative_local_expert_recv_stats != nullptr)
+                    asc_atomic_add(cumulative_local_expert_recv_stats + local_expert_idx, static_cast<int32_t>(carry));
+            }
+            asc_threadfence();
+            if (thread_idx == 0)
+                asc_stcg(kWorkspace.progress.metadata_ready.get_ptr(buffer, core_idx), layout::kMetadataPrefixesReady);
         } else {
             uint32_t carry = 0, num_src_ranks = 0;
             uint32_t first_group_tokens = 0, first_group_src_ranks = 0;
@@ -408,19 +444,24 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
     if (thread_idx < kNumThreadsPerWarp and core_idx < kNumExpertsPerRank) {
         asc_threadfence();
         if (thread_idx == 0) {
-            if constexpr (kConfig.pod_union_two_phase) {
-                asc_atomic_add(kWorkspace.pod_phase0_blocks.get_ptr(buffer), contributed_phase0_blocks);
-                asc_threadfence();
-            }
-            if constexpr (not kConfig.pod_union_v5 or kNumExpertsPerRank > kNumAICores)
+            if constexpr (kConfig.pod_union_v5) {
+                asc_atomic_add(kWorkspace.pod_phase0_blocks.get_ptr(buffer), layout::kCountArrivalBit + contributed_phase0_blocks);
+            } else {
+                if constexpr (kConfig.pod_union_phases) {
+                    asc_atomic_add(kWorkspace.pod_phase0_blocks.get_ptr(buffer), contributed_phase0_blocks);
+                    asc_threadfence();
+                }
                 asc_stcg(kWorkspace.progress.metadata_ready.get_ptr(buffer, core_idx), layout::kMetadataPrefixesReady);
-            asc_atomic_add(kWorkspace.routed_m_block_count.get_ptr(buffer), layout::kCountArrivalBit + num_contributed_m_blocks);
+                asc_atomic_add(kWorkspace.routed_m_block_count.get_ptr(buffer), layout::kCountArrivalBit + num_contributed_m_blocks);
+            }
         }
     }
     if (thread_idx == 0) {
-        const auto routed_m_block_count_ptr = reinterpret_cast<__gm__ volatile uint32_t*>(kWorkspace.routed_m_block_count.get_ptr(buffer));
+        const auto wait_count_ptr = reinterpret_cast<__gm__ volatile uint32_t*>(
+            kConfig.pod_union_v5 ? kWorkspace.pod_phase0_blocks.get_ptr(buffer)
+                                 : kWorkspace.routed_m_block_count.get_ptr(buffer));
         uint32_t packed_count;
-        DG_SIMT_WAIT_UNTIL(((packed_count = *routed_m_block_count_ptr) & ~layout::kCountValueMask) == min(kNumExpertsPerRank, kNumAICores) * layout::kCountArrivalBit,
+        DG_SIMT_WAIT_UNTIL(((packed_count = *wait_count_ptr) & ~layout::kCountValueMask) == min(kNumExpertsPerRank, kNumAICores) * layout::kCountArrivalBit,
             __asc_simt_vf::printf("MegaMoE metadata count timeout: rank=%u core=%u packed_count=0x%x\n", rank_idx, core_idx, packed_count));
     }
 

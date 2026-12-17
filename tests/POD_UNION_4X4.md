@@ -32,11 +32,15 @@
 
 混合段只在跨组行也写入后发布 `kDispatched`。V4 混合段中跨组 Dispatch 和跨组 Combine 按块重叠，跨组排空后补组内 Combine，两个组都写完才发布 `kCombineSent`。长混合段最多留一个 16-block 完成窗口，纯块保留原来的窗口回绕。V4/V5 的跨组放行仍然以当前 AIV1 为单位。
 
-## V5 快启动 + 延后组内 Combine
+## V5 两阶段 Metadata + 延后组内 Combine
 
-`union_sync='v5'` 复用 V2 的两阶段 workspace（不需要 `pod_v4_segments` 和 core 0 串行建调度表）。`build_metadata` 改为**先扫本组 32 rank、再扫跨组 32 rank**，两组在 `expert_src_m_end` 中各自保存独立的 0-based 前缀和。本组前缀建完后立即发布 `kMetadataPrefixesReady`，AIV1 无需等待跨组计数到达和 VF 退出即可启动首批 D1 拉取，与 V0 快启动路径对齐（且早拉严格限制在 Phase 0 内，不会越界进入跨组 Phase 1）。
+`union_sync='v5'` 将 Metadata 也彻底拆分为 **Phase A（仅本组 32P）** 与 **Phase B（仅跨组 32P）**，不需要 `pod_v4_segments` 和 core 0 串行建调度表：
 
-当总 routed M-block 数不超过 48 槽 ring（涵盖 M128 下 BS ≤ 1024 balanced 及多数 skew 场景）时，每个 rank 严格按 **D1 → 排空 → D2 → 排空 → C1 → 排空 → C2** 执行：D1、D2 期间不允许提前发送任何 C（因此 D1→D2 与 D2→C1 切换无 URMA CQE 等待），D2 完成后排空再依次发 C1、排空、发 C2；空阶段自动跳过冗余排空。当总 routed M-block 数超过 48 槽 ring（如 BS2048 或极端 skew）时，自动回退到两阶段 ring 回绕（D1/C1 → 排空 → D2/C2，通过 `kCombineSent` 窗口安全回绕）。每个 AIV1 排空自己的 MTE 和 URMA 后即可换组，不同 AIV1 可以错相。
+1. **Phase A（`M1 + D1`，仅本组 32P）**：`AIV0` 的 `build_metadata` VF 本地一次扫描 `topk_idx` 缓存全部专家的发送路由（`expert_send_meta` + `expert_token_topk_idx` + 本地 `token_dst_metadata`），但**只向本组 32P 发送** `expert_recv_count` / `fast_src_metadata`，并**只等待本组 32P 计数**。本组前缀建完即发布 `kMetadataPrefixesReady` 启动 `D1` 早拉；`pod_phase0_blocks` 汇总后 `AIV0` 立即退出 VF，唤醒 `AIC` 和 `AIV0` 权重流水提前进入 Phase A 路由 GMM 计算，不再被跨组 metadata 阻塞。
+2. **Phase B（`M2 + D2`，仅跨组 32P，与 Phase A GMM 并发）**：本 rank 32 个 `AIV1` 全部排空 `D1`（`pod_phase0_drained == 32`）后，32 个 `AIV1` 均分跨组专家在主循环内非阻塞发送跨组 `M2`（`expert_recv_count` + `fast_src_metadata`），`0..kNumExpertsPerRank-1` 号 `AIV1` 非阻塞接收跨组 32P 计数并汇总写入 `routed_m_block_count`。`M2` 汇总后立即拉取 `D2`，`AIC`/`AIV0` 做完 Phase A GMM 后无缝衔接 Phase B GMM。
+3. **Combine（`C1 → C2`）与 >48 块安全回退**：
+   - 总 routed M-block 数不超过 48 槽 ring（涵盖 M128 下 BS ≤ 1024 balanced 及多数 skew 场景）时，严格按 **M1+D1 → 排空 → M2+D2 → 排空 → C1 → 排空 → C2** 执行，全程任意时刻单卡仅与单一 32P 组通信；空阶段自动跳过冗余排空。
+   - 超过 48 槽 ring（如 BS2048 或极端 skew）时，若 `phase0_blocks <= 48` 则在 `M2` 完成后先排空 `C1` 再跑 `D2/C2`，若 `phase0_blocks > 48` 则 Phase A 内允许 `D1/C1` 窗口回绕、排空后再发 `M2` 进入 `D2/C2`，同样严格不混组、无死锁。
 
 ## 启用
 
