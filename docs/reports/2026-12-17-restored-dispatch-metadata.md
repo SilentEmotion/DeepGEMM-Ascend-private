@@ -89,6 +89,8 @@ CANN 路径 `/usr/local/Ascend/cann-9.3.0`，目标 dav-3510；编译器 SHA256 
 
 ### 逐卡三轮 AIV_METADATA 均值
 
+后续用户指定 native 运行的“约 16 μs”说法已完成只读核验：该目录全池均值为 17.366607 μs，中位数为 16.286500 μs，并关闭了 write Dispatch、URMA Combine 和 PACKED_COMBINE。详见[同源 native 与 write 路径对比报告](2026-12-17-native-write-metadata-comparison.md)，不将其混入本报告的目标配置样本池。
+
 单位 μs，每卡 96 个样本；rank = (主机编号-57)×8 + device。完整分位数及逐卡逐轮分布见上述 statistics.json。
 
 | 主机 | device0 | device1 | device2 | device3 | device4 | device5 | device6 | device7 |
