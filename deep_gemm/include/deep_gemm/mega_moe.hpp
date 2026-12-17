@@ -1114,7 +1114,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
             timer.end(AIC_METADATA_WAIT);
             num_routed_m_blocks = asc_load_dev(routed_m_block_count_ptr) & layout::kCountValueMask;
             if constexpr (kConfig.pod_union_two_phase)
-                phase0_blocks = asc_load_dev(kWorkspace.pod_phase0_blocks.get_ptr(buffer)) & layout::kCountValueMask;
+                phase0_blocks = asc_load_dev(kWorkspace.pod_phase0_blocks.get_ptr(buffer));
             metadata_ready = true;
             continue;
         }
@@ -1921,7 +1921,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             asc_sync_data_barrier(DSB_DDR);
             num_routed_m_blocks = asc_load_dev(routed_m_block_count_ptr) & layout::kCountValueMask;
             if constexpr (kConfig.pod_union_two_phase)
-                phase0_blocks = asc_load_dev(kWorkspace.pod_phase0_blocks.get_ptr(buffer)) & layout::kCountValueMask;
+                phase0_blocks = asc_load_dev(kWorkspace.pod_phase0_blocks.get_ptr(buffer));
             if constexpr (kConfig.pod_union_v5) {
                 lag_enabled = num_routed_m_blocks <= kConfig.get_num_ring_blocks();
                 if (lag_enabled) {
@@ -2569,7 +2569,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
 
         uint32_t phase0_blocks = 0;
         if constexpr (kConfig.pod_union_two_phase)
-            phase0_blocks = asc_load_dev(kWorkspace.pod_phase0_blocks.get_ptr(buffer)) & layout::kCountValueMask;
+            phase0_blocks = asc_load_dev(kWorkspace.pod_phase0_blocks.get_ptr(buffer));
         aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm, kInterleaveNZ>(
             buffer, output, num_tokens, rank_idx, active_bank, reduce, num_routed_m_blocks, phase0_blocks, weights, core_idx, rms_weight, rms_eps, timer);
         if constexpr (kLowLatency and not kSentinel) {

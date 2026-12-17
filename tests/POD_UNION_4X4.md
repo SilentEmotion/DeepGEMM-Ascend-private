@@ -34,7 +34,7 @@
 
 ## V5 快启动 + 延后组内 Combine
 
-`union_sync='v5'` 复用 V2 的两阶段 workspace（不需要 `pod_v4_segments` 和 core 0 串行建调度表）。在单个 512 线程 `build_metadata` SIMT VF 内部，V5 改为**先仅发收本组 32P（`M1`），再紧接并行发收跨组 32P（`M2`）**：两组在 `expert_src_m_end` 中各自保存独立的 0-based 前缀和；本组前缀建完后立即发布 `kMetadataPrefixesReady`，AIV1 无需等待跨组计数到达和 VF 退出即可启动首波 D1 早拉（同时保持 `first_pull_end = min(num_first_wave_blocks, active_routed_blocks)` 不饿死共享专家 SwiGLU），随后 VF 内直接 512 线程并行完成 `M2`，零 `D1` 屏障空洞。
+`union_sync='v5'` 复用 V2 的两阶段 workspace（不需要 `pod_v4_segments` 和 core 0 串行建调度表）。`build_metadata` 保持全 64P 并发发送（避免 VF 内 M1/M2 串行多出额外 RTT），接收端**先扫本组 32 rank、再扫跨组 32 rank**，两组在 `expert_src_m_end` 中各自保存独立的 0-based 前缀和；本组前缀建完后立即发布 `kMetadataPrefixesReady`，AIV1 无需等待跨组计数到达和 VF 退出即可启动首波 D1 早拉（保持 `first_pull_end = min(num_first_wave_blocks, active_routed_blocks)` 不饿死共享专家 SwiGLU）。
 
 当总 routed M-block 数不超过 48 槽 ring（涵盖 M128 下 BS ≤ 1024 balanced 及多数 skew 场景）时，每个 rank 严格按 **D1 → 排空 → D2 → 排空 → C1 → 排空 → C2** 执行：D1、D2 期间不允许提前发送任何 C（因此 D1→D2 与 D2→C1 切换无 URMA CQE 等待），进入 C1 时 Phase A L2 已全部就绪，按块内批量连续发包并将 packed URMA `wqes_per_doorbell` 放宽到 4 以压低 C1 doorbell / MTE3 同步开销，随后排空进入 C2；空阶段自动跳过冗余排空。当总 routed M-block 数超过 48 槽 ring（如 BS2048 或极端 skew）时，自动回退到两阶段 ring 回绕（D1/C1 → 排空 → D2/C2，通过 `kCombineSent` 窗口安全回绕）。每个 AIV1 排空自己的 MTE 和 URMA 后即可换组，不同 AIV1 可以错相。
 
