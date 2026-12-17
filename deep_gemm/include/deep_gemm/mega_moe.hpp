@@ -2479,6 +2479,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     };
     if constexpr (kTimer and kWorkspace.dispatch_urma_write)
         timer.finish_send(AIV_DISPATCH_SEND_INIT, dispatch_init_trace);
+    if constexpr (kWorkspace.dispatch_urma_write) {
+        // Experimental paired-core ordering: AIV0 publishes Complete after
+        // ending AIV_METADATA. Other cores keep progressing independently.
+        comm::wait_until([&]() __aicore__ {
+            if (asc_load_dev(kWorkspace.progress.metadata_ready.get_ptr(buffer, core_idx)) == layout::kMetadataComplete)
+                return true;
+            comm::backoff(64u);
+            return false;
+        }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+    }
     comm::wait_until([&]() __aicore__ {
         const uint32_t prev_pull_blk = pull.pool_block_idx, prev_pull_m = pull.m_idx_in_block;
         const uint32_t prev_epi_done = epi.num_completed_gemms, prev_epi_m = epi.m_idx_in_block;
